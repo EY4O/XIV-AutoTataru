@@ -4,11 +4,10 @@
 
 <p align="center"><strong>Market board automation — buy and sell. One-gil undercuts, handled with extreme prejudice</strong></p>
 
-<p align="center">Let Tataru handle the gil. Undercut, reprice, restock and shop across worlds, all from your summoning bell. AutoTataru is a market board plugin that sells for your retainers and shops for your crafts, and it follows the price limits you set.</p>
+## Why AutoTataru
+Let Tataru handle the gil. Undercut, reprice, restock and shop across worlds, all from your summoning bell. AutoTataru is a market board plugin that sells for your retainers and shops for your crafts, and it follows the price limits you set.
 
 > **Status:** In testing. There is no public build or installable download yet.
-
-## Why AutoTataru
 
 - **Stop reading the board by hand.** AutoTataru prices each item from recent sales, not just the cheapest listing.
 - **Stop checking eight worlds for Yak Milk.** It scans your data center, plans the route and does the shopping.
