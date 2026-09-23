@@ -1,4 +1,4 @@
-# AutoTataru
+<h1 align="center">AutoTataru</h1>
 
 <p align="center"><img src="https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png" alt="AutoTataru icon" width="128" height="128"></p>
 
