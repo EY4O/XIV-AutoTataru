@@ -1,6 +1,6 @@
 # AutoTataru
 
-![AutoTataru icon](https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png)
+<img src="https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png" alt="AutoTataru icon" width="64" height="64">
 
 **A market board companion for retainer selling and price-guided buying in Final Fantasy XIV.**
 
