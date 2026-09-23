@@ -1,10 +1,10 @@
 # AutoTataru
 
-<img src="https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png" alt="AutoTataru icon" width="64" height="64">
+<p align="center"><img src="https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png" alt="AutoTataru icon" width="128" height="128"></p>
 
-**A market board companion for retainer selling and price-guided buying in Final Fantasy XIV.**
+<p align="center"><strong>A market board companion for retainer selling and price-guided buying in Final Fantasy XIV.</strong></p>
 
-AutoTataru brings selling rules, buying limits, and run controls into one in-game workflow. It is built to make market decisions easier to review while keeping you in control of each run.
+<p align="center">AutoTataru brings selling rules, buying limits, and run controls into one in-game workflow. It is built to make market decisions easier to review while keeping you in control of each run.</p>
 
 > **Status:** In testing. There is no public build or installable download yet.
 
