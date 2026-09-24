@@ -5,64 +5,138 @@
 <p align="center"><strong>Market board automation — buy and sell. One-gil undercuts, handled with extreme prejudice</strong></p>
 
 ## Why AutoTataru
-Let Tataru handle the gil. Undercut, reprice, restock and shop across worlds, all from your summoning bell. AutoTataru is a market board plugin that sells for your retainers and shops for your crafts, and it follows the price limits you set.
 
-> **Status:** In testing. There is no public build or installable download yet.
+Let Tataru handle the gil. Undercut, reprice, restock and shop across worlds, all from your summoning bell.
+AutoTataru is a Dalamud plugin for FINAL FANTASY XIV. It sells for your retainers, shops for your crafts, and
+follows the price limits you set.
 
-- **Stop reading the board by hand.** AutoTataru prices each item from recent sales, not just the cheapest listing.
-- **Stop checking eight worlds for Yak Milk.** It scans your data center, plans the route and does the shopping.
+> **Status:** testing release (0.9). It works on any world and data centre of the global client. Buying
+> currently needs the English game client; other client languages are not tested yet.
+
+- **Stop reading the board by hand.** Each item is priced from recent sales, not just the cheapest listing.
+- **Stop checking eight worlds for Yak Milk.** It scans your data centre, plans the route and does the
+  shopping.
 - **Stop overpaying.** Every purchase has a price ceiling, a budget and a spend cap.
 
 ## Selling: your retainers, repriced in one pass
 
-Open the summoning bell and press **Sell All**. AutoTataru visits each retainer, prices every listing and reprices anything that has been undercut.
+Open the summoning bell and press **Sell All**. AutoTataru visits each retainer in turn, lists what your Sell
+List says to sell, and reprices anything that has been undercut.
 
-- **Prices from real sales.** It uses the median of recent sales from Universalis, so one listing at 1 gil or at 9,999,999 gil can't move your price.
-- **You set the lowest price.** Each item gets a minimum it will never sell below. You choose the undercut, either a flat amount or a percentage.
-- **HQ and NQ priced separately.** It knows the difference, even when one of them has little sales history.
-- **Works with AutoRetainer.** If AutoRetainer already runs your ventures, AutoTataru can reprice during the same retainer visit.
-- **Add items from the right-click menu.** Right-click an item in your inventory to add it to the sell list.
+- **Prices from the board itself.** For each item it opens the game's own price comparison and reads the live
+  listings and recent sales. Universalis history backs it up when the game shows too few sales.
+- **Hard to fool.** It works from the median of recent sales. Asks far below that are treated as bait and
+  ignored, and a price never goes further above the median than you allow.
+- **You set the lowest price.** Every item has a minimum it will never sell below. It is prefilled from recent
+  market sales when you add the item, for you to review. The undercut is yours too: a flat amount (one gil by
+  default) or a percentage, globally or per item.
+- **Your own listings are safe.** It won't undercut your other retainers, and it only reprices when the change
+  is big enough and the listing has had time to sell.
+- **Per-item control:** HQ, NQ or either; stack size; how many listings at once across all retainers; units
+  to keep back; and a maximum price.
+- **HQ and NQ priced separately.** An NQ item with no NQ sales takes its reference from HQ sales. HQ is never
+  priced from NQ.
+- **Works with AutoRetainer.** It can sell during AutoRetainer's retainer visits, or repeat Sell All on a timer.
+- **Easy to add items.** Right-click an item in your inventory, or use the hover hotkey. Items it finds already
+  listed on a retainer are added switched off, for you to review.
 
 ## Buying: a shopping list that shops for you
 
-Paste a crafting list. AutoTataru works out what you already have and buys only what you still need, at a fair price, on whichever world sells it cheapest.
+Paste a crafting list. AutoTataru works out what you already have, and buys only what you still need, at a
+fair price, on whichever world sells it cheapest.
 
-- **Imports from Teamcraft.** Paste a Teamcraft list and AutoTataru picks out the raw materials. Each import becomes its own named group that you can switch on or off.
-- **Buys across your data center.** It scans every world, shows you the route, and after you approve it, travels and buys. Travel uses Lifestream and vnavmesh.
-- **Counts what you already own.** Bags, crystals, saddlebag and retainers all count, so it won't buy materials you already have.
-- **Limits set for you.** AutoTataru suggests a price ceiling and budget from market history. You can type your own values to override them.
-- **Checks NPC vendors.** If a vendor sells the item for less, the run won't pay more for it on the board.
-- **Keep in stock.** Pick a quantity for the materials you always use, and each run tops you back up to that amount.
+- **Imports from Teamcraft.** Paste a Teamcraft list, and AutoTataru picks out the raw materials. Each import
+  becomes its own named group, which you can switch on or off, or re-import to update.
+- **Counts what you already own:** bags, crystals and saddlebag, plus retainers as of your last visit.
+- **Limits set for you.** Each entry's price ceiling comes from the median of recent sales on your data centre,
+  plus a margin you choose. Its budget covers the units still wanted. Type your own values to override them.
+- **Buy once, or keep in stock.** Buy a set amount, or pick a stock level and each run tops you back up.
+- **Scan prices, then approve the route.** It asks Universalis where each entry is cheapest and shows the
+  route, skipping worlds that don't save enough to be worth the trip. Nothing moves until you approve it.
+  It also says what finishing the whole list would cost, and one click sets your run budget to that.
+- **Travels for you.** It leaves from a market city (teleporting there with the game's own teleport if
+  needed), visits each world with Lifestream, walks to the board with vnavmesh, and can return you home.
+- **Checks NPC vendors.** The Buy List shows which NPCs sell an item and where. If a reachable NPC charges
+  less, the run won't pay more on the board unless you allow it.
+- **Buys through the game's own board.** It searches, checks that the listing is still exactly what it
+  planned, and confirms only a purchase that states the expected item, quantity and price.
 
 ## You're always in control
 
-- **One-click STOP.** The run halts immediately, from the header or with `/taru stop`.
-- **Stops by itself when something looks wrong.** If a game window shows something it didn't expect, it halts instead of guessing.
-- **Logs every decision.** Each sale and purchase records what it did and why: the median it used, the undercut it applied and the floor it respected.
-- **Imports start switched off.** Items imported from Teamcraft can't be bought until they have limits.
+- **Nothing runs until you turn it on.** Selling and buying both start switched off.
+- **One-click STOP.** A run halts at once, from any AutoTataru window, with a hotkey, or with `/taru stop`.
+- **Stops by itself when something looks wrong.** If a game window shows something unexpected, it halts
+  rather than guessing.
+- **Spend caps everywhere:** a maximum per run and per item, plus a price ceiling.
+- **Never "no limit" by accident.** New and imported entries get automatic limits. An item with too few
+  recent sales gets none, so it isn't bought until you set a limit yourself (or an NPC's price caps it).
+- **Logs every decision.** The Decision Log records what was done and why: the median it used, the undercut
+  it applied, and the limit that stopped a purchase.
+- **Paced like a person.** Every action waits a minimum interval, which you can set.
 
-## Installation after the first release
+## See everything at a glance
 
-AutoTataru will be distributed through [Looneth's Dalamud repository](https://github.com/EY4O/XIV-Plugins). After a public build is announced:
+- **Retainers:** each retainer's gil, market slots and listings, and how every listing compares with the
+  cheapest competitor.
+- **Sale History:** your sales, from sale notices and each retainer's own sale list, with totals per item.
+  You choose how many days to keep.
+- **Inventory, Sell List and Buy List** tabs, and a **welcome guide** in Tataru's own words with a
+  getting-started checklist and pricing presets.
+- **Your look:** a dark theme with a gil gold accent that marks each screen's main button, red for STOP, and
+  coloured status labels. Pick another accent, or switch back to Dalamud's own styling, in Settings.
 
-1. Open Dalamud settings with `/xlsettings` in game.
+## Installation
+
+1. In game, open Dalamud settings with `/xlsettings`.
 2. Under **Experimental → Custom Plugin Repositories**, add this URL and save:
 
    ```text
    https://ey4o.github.io/XIV-Plugins/repo.json
    ```
 
-3. Open `/xlplugins` and install AutoTataru from the plugin installer.
+3. Open `/xlplugins`, then find and install **AutoTataru**. The welcome guide opens the first time you log in.
 
-The feed is currently empty while AutoTataru is being tested. Adding it now will not provide an early build.
+**Required for buying on other worlds:** [Lifestream](https://github.com/NightmareXIV/Lifestream) and
+[vnavmesh](https://github.com/awgil/ffxiv_navmesh). Selling, and buying on the world you're on, need neither.
+[AutoRetainer](https://github.com/PunishXIV/AutoRetainer) is optional.
 
-## Follow the project
+## Commands
 
-- [AutoTataru plugin page](https://ey4o.github.io/XIV-Plugins/plugins/autotataru/) for status and feature information.
-- [Looneth's plugin directory](https://ey4o.github.io/XIV-Plugins/) for repository instructions and future plugins.
+| Command | What it does |
+| --- | --- |
+| `/taru` | Open the main window |
+| `/taru config` | Open settings |
+| `/taru welcome` | Open the welcome guide |
+| `/taru sell` | Sell on the retainer whose market is open |
+| `/taru sellall` | Sell All across your retainers |
+| `/taru buy` | Buy the Buy List now from the live board: here, or on every ticked world when world visits are on |
+| `/taru add` | Add the item you last hovered to the Sell List |
+| `/taru price <itemId> [hq]` | Price suggestion for a Sell List entry |
+| `/taru stop` | Halt everything immediately |
+| `/taru resume` | Clear a halt |
 
-Release notes and downloads will be added here when a public build is ready.
+## Reporting a problem
 
-## Use and redistribution
+Open an issue on this repository. Include what you expected and what happened. Attach the lines around the
+problem from `/xllog`, or copy them from the **Decision Log** tab, which says why each step was taken.
 
-AutoTataru is not licensed for reuse or redistribution at this stage. Please do not sell or redistribute AutoTataru or its project materials without permission from Looneth. Usage terms for a public build will be published with that release.
+## Please read before using
+
+Third-party tools are against the FINAL FANTASY XIV Terms of Service. Automating the market board carries a
+real risk to your account, and you use AutoTataru at your own risk. AutoTataru is not affiliated with or
+endorsed by Square Enix.
+
+AutoTataru was written from scratch. Market data comes from [Universalis](https://universalis.app). World
+travel, movement and retainer turns are requested from Lifestream, vnavmesh and AutoRetainer through their
+public IPC; none of their code is included. The way retainer dialogue is advanced follows the approach used in
+[ECommons](https://github.com/NightmareXIV/ECommons) (MIT), reimplemented here.
+
+## Licence
+
+Copyright (C) 2026 Looneth
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero
+General Public License as published by the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+[LICENSE](LICENSE) file for details.

@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MarketPilot.Core/MarketPilot.Core.csproj" />
+    <Project Path="src/MarketPilot/MarketPilot.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MarketPilot.Core.Tests/MarketPilot.Core.Tests.csproj" />
+  </Folder>
+</Solution>
