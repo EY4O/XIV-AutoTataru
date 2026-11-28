@@ -187,7 +187,7 @@ public sealed class MainWindow : ThemedWindow
     }
 
     private const string RepoUrl = "https://ey4o.github.io/XIV-Plugins/";
-    private const string SourceUrl = "https://github.com/EY4O/AutoTataru";
+    private const string SourceUrl = "https://github.com/EY4O/XIV-AutoTataru";
 
     /// <summary>Extra vertical space around the About icon.</summary>
     private static void IconGap() => ImGui.Dummy(new Vector2(0, 16 * ImGuiHelpers.GlobalScale));
