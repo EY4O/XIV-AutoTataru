@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameInventory GameInventory { get; private set; } = null!;
     [PluginService] internal static IMarketBoard MarketBoard { get; private set; } = null!;
     [PluginService] internal static ITextureProvider TextureProvider { get; private set; } = null!;
+    [PluginService] internal static ITextureReadbackProvider TextureReadback { get; private set; } = null!;
     [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
@@ -337,6 +338,7 @@ public sealed class Plugin : IDalamudPlugin
         ("price command", PricingCommand.Dispose),
         ("windows", () => PluginInterface.UiBuilder.Draw -= WindowSystem.Draw),
         ("retainer toolbar", () => PluginInterface.UiBuilder.Draw -= Toolbar.Draw),
+        ("pictures", SharpImages.Clear),
         ("settings button", () => PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi),
         ("main button", () => PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi),
         ("command", () => CommandManager.RemoveHandler(CommandName)),

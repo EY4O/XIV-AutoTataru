@@ -161,15 +161,11 @@ public sealed class MainWindow : ThemedWindow
         CenteredDisabled("A Scions' ever-resourceful receptionist and merchant.");
         IconGap();
 
-        // Same file Dalamud shows in the plugin list (images/icon.png next to the DLL).
-        var iconPath = Path.Combine(Plugin.PluginInterface.AssemblyLocation.DirectoryName ?? "", "images", "icon.png");
-        var icon = Plugin.TextureProvider.GetFromFile(iconPath).GetWrapOrDefault();
-        if (icon != null)
-        {
-            var size = new Vector2(128, 128) * ImGuiHelpers.GlobalScale;
-            ImGui.SetCursorPosX(Math.Max(0, (ImGui.GetContentRegionAvail().X - size.X) / 2) + ImGui.GetCursorPosX());
-            ImGui.Image(icon.Handle, size);
-        }
+        // The picture of the plugin list, as about.png: the packager leaves images/icon.png out of the release.
+        var iconPath = Path.Combine(Plugin.PluginInterface.AssemblyLocation.DirectoryName ?? "", "images", "about.png");
+        var size = 128 * ImGuiHelpers.GlobalScale;
+        ImGui.SetCursorPosX(Math.Max(0, (ImGui.GetContentRegionAvail().X - size) / 2) + ImGui.GetCursorPosX());
+        SharpImages.DrawFile(iconPath, size);
         IconGap();
         DrawGuideButtons();
         IconGap();

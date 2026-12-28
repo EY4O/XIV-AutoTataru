@@ -1,7 +1,6 @@
 using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using MarketPilot.Core.Config;
@@ -51,10 +50,7 @@ internal static class Widgets
     /// <summary>The item's own icon, as tall as a button, with the cursor left beside it. Blank while the game loads it.</summary>
     public static void ItemIcon(Plugin plugin, uint itemId, bool hq = false)
     {
-        var size = new Vector2(ImGui.GetFrameHeight());
-        var texture = plugin.Items.Get(itemId) is { } info
-            ? Plugin.TextureProvider.GetFromGameIcon(new GameIconLookup(info.Icon, hq)).GetWrapOrDefault() : null;
-        if (texture != null) ImGui.Image(texture.Handle, size); else ImGui.Dummy(size);
+        SharpImages.DrawIcon(plugin.Items.Get(itemId)?.Icon ?? 0, hq, ImGui.GetFrameHeight());
         ImGui.SameLine(0, Px(7));
         ImGui.AlignTextToFramePadding();
     }

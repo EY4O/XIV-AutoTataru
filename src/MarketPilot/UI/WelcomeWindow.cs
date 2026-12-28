@@ -580,10 +580,9 @@ public sealed class WelcomeWindow : ThemedWindow
     private void Portrait(float size, bool centre = true)
     {
         var path = Path.Combine(Plugin.PluginInterface.AssemblyLocation.DirectoryName ?? "", "images", "icon1.png");
-        if (Plugin.TextureProvider.GetFromFile(path).GetWrapOrDefault() is not { } icon) return;
-        var scaled = new Vector2(size, size) * ImGuiHelpers.GlobalScale;
-        if (centre) ImGui.SetCursorPosX(Math.Max(0, (ImGui.GetContentRegionAvail().X - scaled.X) / 2) + ImGui.GetCursorPosX());
-        ImGui.Image(icon.Handle, scaled);
+        var scaled = size * ImGuiHelpers.GlobalScale;
+        if (centre) ImGui.SetCursorPosX(Math.Max(0, (ImGui.GetContentRegionAvail().X - scaled) / 2) + ImGui.GetCursorPosX());
+        SharpImages.DrawFile(path, scaled);
     }
 
     /// <summary>A labelled setting on one line; locked during runs like Settings, and saved when it changes.</summary>
