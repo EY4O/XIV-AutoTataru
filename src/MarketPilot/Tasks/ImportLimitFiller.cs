@@ -30,7 +30,7 @@ public sealed class ImportLimitFiller(Plugin plugin) : IDisposable
         if (Running || plugin.RunActive) return;
         var settings = plugin.Settings.Buying;
         // Automatic entries have their limits worked out when needed (D-094); only own-limit entries need filling in.
-        var entries = settings.Items.Where(i => i.GroupId == group.Id && i.Limits == LimitMode.Manual &&
+        var entries = settings.Items.Where(i => i.GroupId == group.Id && i.Source == BuySource.Market && i.Limits == LimitMode.Manual &&
                                                 (i.MaxUnitPrice == 0 || i.MaxSpend == 0))
             .Select(i => (i.Id, i.ItemId, i.Hq, i.Quantity, i.Name)).ToArray();
         groupName = group.Name;
@@ -58,7 +58,7 @@ public sealed class ImportLimitFiller(Plugin plugin) : IDisposable
                     var suggestion = ImportLimits.Suggest(market, e.Hq, e.Quantity, margin, out var reason);
                     found.Add(new(e.Id, e.Name, suggestion, reason));
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { throw; }
                 catch (Exception ex) { found.Add(new(e.Id, e.Name, null, "Universalis request failed: " + ex.Message)); }
             }
             return found;

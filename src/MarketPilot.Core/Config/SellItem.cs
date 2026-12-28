@@ -35,7 +35,10 @@ public sealed class SellItem
     /// <summary>Removed from the list once its listings are posted and sold.</summary>
     public bool Temporary { get; set; }
 
-    /// <summary>Hard floor in gil. Null means the item is never listed (skipped and logged).</summary>
+    /// <summary>
+    /// Hard floor in gil. Null means no typed floor: the run works one out when the automatic minimum is on (D-122),
+    /// and otherwise the item is never listed (skipped and logged).
+    /// </summary>
     private uint? minPrice;
     public uint? MinPrice { get => minPrice; set { minPrice = value; MinPriceRevision++; } }
     [System.Text.Json.Serialization.JsonIgnore] public int MinPriceRevision { get; private set; }
@@ -65,14 +68,16 @@ public sealed class SellItem
 
     /// <summary>
     /// Why this entry cannot be sold right now, or null if it is eligible.
-    /// A missing floor is not a validation error (it is the default), but it blocks selling.
+    /// A missing floor is not a validation error (it is the default). It blocks selling unless the automatic minimum
+    /// is on (D-122), when the run works the floor out itself.
     /// </summary>
-    public string? SkipReason()
+    /// <param name="automaticMinimum"><see cref="SellingSettings.AutomaticMinPrice"/>, where a floor can be worked out.</param>
+    public string? SkipReason(bool automaticMinimum = false)
     {
         if (!Enabled) return "Disabled.";
         var errors = Validate();
         if (errors.Count > 0) return "Invalid settings: " + string.Join(" ", errors);
-        if (MinPrice is null) return "No min price set; items without a floor are never listed.";
+        if (MinPrice is null && !automaticMinimum) return "No min price set; items without a floor are never listed.";
         return null;
     }
 

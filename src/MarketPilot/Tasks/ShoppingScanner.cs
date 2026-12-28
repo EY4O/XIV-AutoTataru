@@ -21,19 +21,23 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
     /// <param name="Vendor">An NPC cheaper than the market (D-091); the item leaves the route for the player to buy there.</param>
     /// <param name="Listed">Where this item is listed, and the cheapest stack within limits per world (D-098, D-100).</param>
     /// <param name="Full">The same scan without the run budget, for what finishing the list costs (D-119).</param>
+    /// <param name="Basis">What the limits in <paramref name="Listed"/> were worked out from (D-130).</param>
     public sealed record Row(BuyItem Item, ItemScan Scan, string BestWorld, string ThisWorld, TimeSpan Age,
-        VendorPick? Vendor = null, WorldListings? Listed = null, ItemScan? Full = null);
+        VendorPick? Vendor = null, WorldListings? Listed = null, ItemScan? Full = null, ScanBasis? Basis = null);
 
     /// <summary>
     /// Per item and quality, where it was listed at the last scan and the cheapest stack within limits per world, or
     /// null when there is no scan young enough to trust (the route's own 20-minute lifetime). A run uses it to avoid
-    /// searching, or travelling for, what cannot be bought there (D-098, D-100).
+    /// searching, or travelling for, what cannot be bought there (D-098, D-100). An entry whose data centre, margin, NPC
+    /// price, limit mode or typed ceiling has changed since the scan is left out, and so is searched for (D-130).
     /// </summary>
-    public IReadOnlyDictionary<(uint, bool), WorldListings>? FreshListings() =>
-        ScannedAt is { } at && DateTimeOffset.UtcNow - at < RouteLifetime
-            ? Results.Where(r => r.Listed != null).GroupBy(r => (r.Item.ItemId, r.Item.Hq))
-                .ToDictionary(g => g.Key, g => g.First().Listed!)
-            : null;
+    public IReadOnlyDictionary<(uint, bool), WorldListings>? FreshListings(IEnumerable<(BuyItem Item, ScanBasis Basis)> wanted)
+    {
+        if (!Offer.Fresh) return null;
+        var rows = Results.Where(r => r.Listed != null).GroupBy(r => (r.Item.ItemId, r.Item.Hq)).ToDictionary(g => g.Key, g => g.First());
+        return wanted.Where(w => rows.TryGetValue((w.Item.ItemId, w.Item.Hq), out var row) && row.Basis == w.Basis)
+            .ToDictionary(w => (w.Item.ItemId, w.Item.Hq), w => rows[(w.Item.ItemId, w.Item.Hq)].Listed!);
+    }
 
     private readonly CancellationTokenSource lifetime = new();
     private Task? pending;
@@ -44,7 +48,25 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
     public bool Attempted { get; private set; }
     public string Status { get; private set; } = "Not scanned yet.";
     public IReadOnlyList<Row> Results { get; private set; } = [];
-    public DateTimeOffset? ScannedAt { get; private set; }
+
+    /// <summary>How old the scan is, and whether its route may still be approved (D-130).</summary>
+    public RouteOffer Offer { get; } = new(limitsNow: () => Limits(plugin));
+
+    private static (long Revision, DateTimeOffset At, RouteLimits Value)? limitsCache;
+
+    /// <summary>
+    /// Today's price limits. The window asks on every frame, so they are read again only after a settings change, and
+    /// twice a second besides, in case an edit did not announce itself.
+    /// </summary>
+    private static RouteLimits Limits(Plugin plugin)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (limitsCache is { } c && c.Revision == plugin.SettingsRevision && now - c.At < TimeSpan.FromMilliseconds(500)) return c.Value;
+        var value = RouteLimits.Of(plugin.Settings.Buying);
+        limitsCache = (plugin.SettingsRevision, now, value);
+        return value;
+    }
+    public DateTimeOffset? ScannedAt => Offer.ScannedAt;
 
     /// <summary>The route these prices suggest. A proposal only: the user approves it before anything moves.</summary>
     public ShoppingRoute? Route { get; private set; }
@@ -52,14 +74,14 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
     /// <summary>What finishing the list on <see cref="Route"/> costs, with the run budget set aside (D-119).</summary>
     public ShoppingTally? Tally { get; private set; }
 
-    /// <summary>The run budget the last scan planned with: each entry's fill in <see cref="Route"/> stops at it.</summary>
-    public uint ScannedBudget { get; private set; }
+    /// <summary>
+    /// The run budget offered for approval with <see cref="Route"/>: the tally plus the headroom, under the saved limit
+    /// (M18e, D-123). Read with today's settings, so a limit changed after the scan still holds it down.
+    /// </summary>
+    public uint? Proposal => ShopApproval.Propose(Tally, plugin.Settings.Buying.MaxSpendPerRun,
+        plugin.Settings.Buying.BudgetHeadroomPercent);
 
-    /// <summary>Prices go stale; a route older than this is not offered for approval.</summary>
-    public static readonly TimeSpan RouteLifetime = TimeSpan.FromMinutes(20);
-
-    public bool RouteUsable => Route is { Stops.Count: > 0 } && ScannedAt is { } at &&
-        DateTimeOffset.UtcNow - at < RouteLifetime;
+    public bool RouteUsable => Route is { Stops.Count: > 0 } && Offer.Usable;
 
     public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
 
@@ -74,8 +96,13 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
         var items = merged.Where(m => m.Conflict == null).Select(m => m.Item).ToArray();
         if (items.Length == 0)
         {
-            Status = "No enabled entries to scan.";
-            plugin.Decisions.Record("Buy", "Scan skipped", "No enabled Buy List entries.");
+            // A currency-shop entry has no price to scan (D-125): say where it is bought, so Shop does not look broken.
+            var currency = BuyEntries.CurrencyShop(plugin.Settings.Buying).Count > 0;
+            Status = currency ? "No market-board entry to scan. Currency-shop entries use the approval in Currency shops."
+                : "No enabled entries to scan.";
+            plugin.Decisions.Record("Buy", "Scan skipped", currency
+                ? "No market-board entry is switched on. Currency-shop entries have no price to scan; the Currency shops block has their approval."
+                : "No enabled Buy List entries.");
             return;
         }
         // Prices are compared against the world the player is on, across the data centre they are on (M15): the home world
@@ -84,7 +111,9 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
         var scope = Worlds.DataCentre;
         if (scope.Length == 0) { Status = "Log in to scan prices."; return; }
         Visiting = Worlds.Visiting;
-        var budget = plugin.Settings.Buying.MaxSpendPerRun;
+        // The saved limit, or none: with none, each entry fills to its own limits, so the route already plans the whole
+        // list and no second scan is needed once a budget is approved (M18e, D-123).
+        var budget = ShopApproval.PlanningBudget(plugin.Settings.Buying.MaxSpendPerRun);
         // Wanted is read on this thread: the observed inventory is not safe to touch from a background task.
         var wanted = items.ToDictionary(i => i.Id, i => i.KeepInStock ? i.Quantity - (int)Held(i) : i.Quantity);
         // The NPC to compare against is chosen here too: teleport ranks read game state, which a background task must not.
@@ -96,10 +125,11 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
             t => ranks.TryGetValue(t, out var r) ? r : ranks[t] = Travel.TeleportRank(t)));
         Status = $"Scanning {items.Length} item(s) across the data centre…";
         Results = [];
+        Offer.Withdraw();
         Route = null;
         Tally = null;
-        // The ticks are only shown, and only restrict a route, while world visits are on (D-104). Only this data centre's
-        // ticks count, and none while visiting another one (M15).
+        // The ticks are only shown, and only restrict a route, while "Only visit ticked worlds" is on (D-104, D-123). Only
+        // this data centre's ticks count, and none while visiting another one (M15).
         var dataCentreWorlds = Worlds.DataCentreWorlds().Select(w => (int)w.RowId).ToHashSet();
         var allowed = plugin.Settings.Buying.CrossWorld && !Visiting
             ? plugin.Settings.Buying.Worlds.Select(w => (int)w).Where(dataCentreWorlds.Contains).ToHashSet() : [];
@@ -108,7 +138,8 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
             $"Asking Universalis for {scope} prices on {items.Length} entr{(items.Length == 1 ? "y" : "ies")}. " +
             "Prices only: nothing travels or is bought.");
         var margin = plugin.Settings.Buying.ImportMarginPercent;
-        pending = Task.Run(() => ScanAll(items, wanted, vendors, budget, home, scope, threshold, allowed, margin), lifetime.Token);
+        var limits = RouteLimits.Of(plugin.Settings.Buying); // noted now: they may change while the scan runs
+        pending = Task.Run(() => ScanAll(items, wanted, vendors, budget, home, scope, threshold, allowed, margin, limits), lifetime.Token);
     }
 
     /// <summary>The last scan ran on another data centre: its route is for reading, and only this world is bought on.</summary>
@@ -118,7 +149,7 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
         plugin.Observations.StockOf(item.ItemId, item.Hq, plugin.Settings.Buying.StockOptions).Total;
 
     private async Task ScanAll(BuyItem[] items, Dictionary<Guid, int> wanted, Dictionary<Guid, VendorOffer?> vendors,
-        uint budget, int home, string scope, uint minSaving, HashSet<int> allowed, int margin)
+        uint budget, int home, string scope, uint minSaving, HashSet<int> allowed, int margin, RouteLimits limits)
     {
         var rows = new List<Row>();
         var failed = new List<string>();
@@ -143,12 +174,13 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
             // Items an NPC sells for less are bought there by hand, so the market route leaves them out (D-091).
             Route = ShoppingRoutePlanner.Build(rows.Where(r => r.Vendor == null).Select(r => r.Scan).ToList(), home, minSaving, allowed);
             Tally = ShoppingTally.Build(Route, rows.Where(r => r.Vendor == null && r.Full != null).Select(r => r.Full!).ToList());
-            ScannedBudget = budget;
-            ScannedAt = DateTimeOffset.UtcNow;
+            Offer.Offer(limits);
             plugin.Decisions.Record("Buy", "Route proposed", Describe(Route));
             if (Tally.Needed > 0)
                 plugin.Decisions.Record("Buy", "To finish the list", $"About {Tally.Needed:N0} gil on this route, with each " +
-                    $"entry's own limits and no run budget; the run budget is {budget:N0}." +
+                    "entry's own limits and no run budget; " + (budget == uint.MaxValue
+                        ? "no run limit is saved, so the budget is the figure you approve."
+                        : $"your saved run limit is {budget:N0}.") +
                     (Tally.Short.Count > 0 ? $" Whole stacks within limits won't finish {string.Join(", ", Tally.Short)}." : ""));
             var advised = rows.Count(r => r.Vendor == null && r.Scan.Best != null && r.Scan.Best.WorldId != home);
             var fromNpcs = rows.Count(r => r.Vendor != null);
@@ -173,11 +205,12 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
         var snapshot = await plugin.PricingCommand
             .GetMarketAsync(item.ItemId, item.Hq, 20, lifetime.Token, scope).ConfigureAwait(false);
         // Automatic limits come from this same snapshot, so the scan and its route use the numbers they show (D-094).
+        var basis = new LimitBasis(scope, margin, npc?.Price);
         (uint, uint)? auto = null; string? autoReason = null;
         if (item.Limits == LimitMode.Auto)
         {
             var ceiling = AutoLimits.Ceiling(snapshot, item.Hq, margin, npc?.Price, DateTimeOffset.UtcNow, out var why);
-            plugin.AutoLimitBook.Record(item.ItemId, item.Hq, ceiling, why);
+            plugin.AutoLimitBook.Record(item.ItemId, item.Hq, ceiling, why, basis);
             autoReason = why;
             if (ceiling is { } c) auto = (c, AutoLimits.Budget(c, wanted));
             plugin.Decisions.Record("Buy", "Auto limits", why, item.Name);
@@ -191,7 +224,8 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
             ? auto is { } a ? AutoLimits.Capped(a.Item1, item.MaxUnitPrice) : 1u // no automatic limit: nothing within limits
             : item.MaxUnitPrice;
         var listed = WorldListings.From(snapshot.Data.Listings ?? [], item.Hq, stackCeiling, npc?.Price);
-        var row = new Row(item, scan, WorldName(scan.Best?.WorldId), WorldName(home), age, vendor, listed, full);
+        var row = new Row(item, scan, WorldName(scan.Best?.WorldId), WorldName(home), age, vendor, listed, full,
+            ScanBasis.Of(item, basis));
         plugin.Decisions.Record("Buy", "Scan", Describe(row, home), item.Name);
         if (vendor != null)
             plugin.Decisions.Record("Buy", "Cheaper from an NPC", vendor.Reason +
@@ -207,11 +241,17 @@ public sealed class ShoppingScanner(Plugin plugin) : IDisposable
         if (route.Note != null) return route.Note + Unticked(route);
         var stops = string.Join(" then ", route.Stops.Select(s =>
             $"{WorldName(s.WorldId)} ({string.Join(", ", s.Items.Select(i => $"{i.Offer.Units:N0} {i.Item.Name}"))})"));
-        var skipped = route.Skipped.Count == 0 ? "" :
-            $" Skipped {string.Join(", ", route.Skipped.Select(s => $"{WorldName(s.WorldId)} (saves only {s.Saving:N0})"))}.";
-        return $"{stops}. About {route.EstimatedSpend:N0} gil, {route.SavingSummary()}.{skipped}{Unticked(route)} " +
+        var notes = RouteNotes(route);
+        return $"{stops}. About {route.EstimatedSpend:N0} gil, {route.SavingSummary()}.{(notes.Length > 0 ? " " + notes : "")} " +
             "Nothing moves until you approve it.";
     }
+
+    /// <summary>The worlds the route leaves out and what that costs, for the route panel; empty when there is nothing to say.</summary>
+    public string RouteNotes(ShoppingRoute route) => ((route.Skipped.Count == 0 ? "" :
+        $"Skipped {string.Join(", ", route.Skipped.Select(s => $"{WorldName(s.WorldId)} (saves only {s.Saving:N0})"))}.") +
+        Unticked(route)).Trim();
+
+    public string NameOf(int worldId) => WorldName(worldId);
 
     /// <summary>Names what the ticked worlds cost, so a narrower search never passes for the cheapest (D-104).</summary>
     private static string Unticked(ShoppingRoute route)

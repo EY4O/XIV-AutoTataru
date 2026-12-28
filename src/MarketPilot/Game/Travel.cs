@@ -7,6 +7,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using Lumina.Excel.Sheets;
+using MarketPilot.Core.Shops;
 using MarketPilot.Core.Tasks;
 
 namespace MarketPilot.Game;
@@ -76,7 +77,7 @@ public sealed class Travel(Plugin plugin)
         if (buying.Ready)
         {
             Remember(); StopMovement();
-            interacted = false; interactAttempts = 0; cityHopSent = false;
+            interacted = false; interactAttempts = 0; cityHopSent = false; pathIdleSince = null; npcApproaches = 0;
             return StepResult.Done;
         }
         var player = Plugin.ObjectTable.LocalPlayer;
@@ -92,7 +93,8 @@ public sealed class Travel(Plugin plugin)
             if (allowMovement && plugin.Configuration.BoardSpots.TryGetValue(Plugin.ClientState.TerritoryType, out var spot))
             {
                 var target = new Vector3(spot.X, spot.Y, spot.Z);
-                if (Vector3.Distance(player.Position, target) > 8) return Approach(target, "the market board's usual spot");
+                if (Vector3.Distance(player.Position, target) > 8)
+                    return WalkToBoard(player.Position, target, "the market board's usual spot");
             }
             // A board in another zone (New versus Old Gridania, say) cannot be walked to: vnavmesh paths within a
             // zone, so this needs aethernet travel and is not something the run can do for itself yet (D-078).
@@ -119,18 +121,22 @@ public sealed class Travel(Plugin plugin)
                 // Give the teleport time to land: the step's own deadline bounds a failed one.
                 if (LifeBusy() || DateTimeOffset.UtcNow - cityHopAt < TimeSpan.FromSeconds(6)) return StepResult.Wait;
             }
-            throw new InvalidOperationException(elsewhere
-                ? $"No market board in this zone (territory {Plugin.ClientState.TerritoryType}), and the boards " +
-                  $"AutoTataru knows are in other zones ({string.Join(", ", plugin.Configuration.BoardSpots.Keys)}). " +
-                  "Stand at this city's board once and run a buy from the Buy List, so arrivals here can walk to it. " +
-                  "Nearest objects: " + Nearby(player)
-                : "No loaded market board nearby. Move near one and restart. Nearest objects: " + Nearby(player));
+            // The details are for the log file; the player gets one thing to do (D-135).
+            Plugin.Log.Information($"[Travel] No market board in reach in territory {Plugin.ClientState.TerritoryType}; boards known in " +
+                $"[{string.Join(", ", plugin.Configuration.BoardSpots.Keys)}]. Nearest objects: {Nearby(player)}");
+            throw new InvalidOperationException(plugin.Configuration.BoardSpots.Count == 0
+                ? "I don't know where any market board is yet. Open one in any city once, then start again."
+                : elsewhere
+                    ? "There is no market board that I know in this zone. Open this city's market board once, or go to a city where " +
+                      "you have opened one, then start again."
+                    : "I can't see a market board near you. Open one yourself, then start again.");
         }
         if (Vector3.Distance(player.Position, board.Position) > 3)
         {
-            if (!allowMovement) throw new InvalidOperationException("Open the market board first, or enable cross-world travel.");
-            return Approach(board.Position, "the market board");
+            if (!allowMovement) throw new InvalidOperationException("Open the market board first. Only a route that travels walks to it.");
+            return WalkToBoard(player.Position, board.Position, "the market board");
         }
+        pathIdleSince = null; npcApproaches = 0;
         if (ownsMovement) { StopMovement(); stoppedAt = DateTimeOffset.UtcNow; }
         // The game ignores an interact sent while the character is still settling from pathfinding.
         if (DateTimeOffset.UtcNow - stoppedAt < TimeSpan.FromMilliseconds(750)) return StepResult.Wait;
@@ -172,6 +178,23 @@ public sealed class Travel(Plugin plugin)
                 $"{board.Name.TextValue} base={board.BaseId} at {distance:F1}y, hitbox {board.HitboxRadius:F1}, " +
                 $"in view range {target->IsObjectInViewRange(obj)}.");
         }
+        return StepResult.Wait;
+    }
+
+    /// <summary>
+    /// Walks to a board. A path that ends short of it is started again, to where the board really stands, up to three
+    /// times, as for an NPC; before D-130 the run waited out the whole two-minute step instead.
+    /// </summary>
+    private StepResult WalkToBoard(Vector3 from, Vector3 target, string what)
+    {
+        if (!ownsMovement) return Approach(target, what);
+        if (PathBusy()) { pathIdleSince = null; return StepResult.Wait; }
+        pathIdleSince ??= DateTimeOffset.UtcNow;
+        if (DateTimeOffset.UtcNow - pathIdleSince < TimeSpan.FromMilliseconds(1500)) return StepResult.Wait;
+        if (++npcApproaches > 3)
+            throw new InvalidOperationException($"The path to {what} ended {Vector3.Distance(from, target):F1} yalms away. " +
+                "Open the market board yourself, then start again.");
+        StopMovement(); pathIdleSince = null;
         return StepResult.Wait;
     }
 
@@ -317,7 +340,7 @@ public sealed class Travel(Plugin plugin)
     /// Walks to this zone's aetheryte before world travel (D-083). Standing at the board instead leaves Lifestream to
     /// teleport to its own city first, which costs a hop out and a hop back at every stop.
     /// </summary>
-    public StepResult ReachAetheryte()
+    public StepResult ReachAetheryte(float within = 12)
     {
         var player = Plugin.ObjectTable.LocalPlayer;
         if (player == null) return StepResult.Wait;
@@ -326,15 +349,274 @@ public sealed class Travel(Plugin plugin)
             .OrderBy(o => Vector3.DistanceSquared(player.Position, o.Position)).FirstOrDefault();
         // Not loaded, or already there: travelling from here is the caller's problem, not something to walk for.
         if (aetheryte == null) { StopMovement(); return StepResult.Done; }
-        if (Vector3.Distance(player.Position, aetheryte.Position) <= 12) { StopMovement(); return StepResult.Done; }
+        if (Vector3.Distance(player.Position, aetheryte.Position) <= within) { StopMovement(); return StepResult.Done; }
         return Approach(aetheryte.Position, "the aetheryte");
     }
 
+    // ---- Reaching a place in another zone (M20c stop 2, D-129) ----
+
+    private static bool IpcError(Exception ex) => ex.GetType().Namespace == "Dalamud.Plugin.Ipc.Exceptions";
+
+    /// <summary>
+    /// The aethernet shard or aetheryte Lifestream says the character stands at, or 0: none, or Lifestream is not
+    /// there. From Lifestream's public IPC source (GetActiveAetheryte), as the world-travel calls are (D-019).
+    /// </summary>
+    private static uint ActiveAetheryte()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<uint>("Lifestream.GetActiveAetheryte").InvokeFunc(); }
+        catch (Exception ex) when (IpcError(ex)) { return 0; }
+    }
+
+    /// <summary>Lifestream answers, so the aethernet can be asked for. Without it a run teleports and walks.</summary>
+    public static bool AethernetAvailable()
+    {
+        try { _ = Plugin.PluginInterface.GetIpcSubscriber<uint>("Lifestream.GetActiveAetheryte").InvokeFunc(); return true; }
+        catch (Exception ex) when (IpcError(ex)) { return false; }
+    }
+
+    /// <summary>The gil the game asks for a teleport to this main aetheryte now, or null when the player cannot teleport there.</summary>
+    public static unsafe uint? TeleportCost(uint aetheryteId)
+    {
+        var telepo = Telepo.Instance();
+        if (telepo == null) return null;
+        telepo->UpdateAetheryteList();
+        var list = telepo->TeleportList;
+        for (var i = 0; i < list.Count; i++)
+            if (list[i].AetheryteId == aetheryteId) return list[i].IsFreeAetheryte ? 0 : list[i].GilCost;
+        return null;
+    }
+
+    private static float Flat(Vector3 a, Vector3 b) => Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
+
+    /// <summary>Yalms past the shard's own distance within which the character is "already there" and just walks.</summary>
+    private const float NearEnough = 60;
+
+    private bool aethernetSent, aethernetTried;
+    private DateTimeOffset aethernetAt;
+    private DateTimeOffset? aetheryteSince;
+    private int teleportTries;
+
+    /// <summary>
+    /// Brings the character near a place in another zone: the game's own teleport to a main aetheryte (D-082), then,
+    /// when the route has one, the aethernet to a shard through Lifestream's public IPC, AethernetTeleportById. Done
+    /// means "in the zone and near enough to walk"; the walk itself is <see cref="OpenNpc"/>.
+    /// </summary>
+    /// <param name="route">From <see cref="PlaceRoutes.Choose"/>, or null when the place is only reachable on foot from here.</param>
+    public unsafe StepResult ReachPlace(PlaceRoute? route, uint territory, Vector3 spot, string what)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var here = (uint)Plugin.ClientState.TerritoryType;
+        if (teleportTarget != 0)
+        {
+            // In flight until the zone really changes, exactly as for a market city (D-083, D-084).
+            var telepo = Telepo.Instance();
+            var inFlight = Plugin.Condition[ConditionFlag.BetweenAreas] || Plugin.Condition[ConditionFlag.Casting] ||
+                (telepo != null && telepo->ActiveTeleportRequest);
+            if (here == teleportFrom)
+            {
+                if (inFlight || now - teleportAt < TimeSpan.FromSeconds(12)) return StepResult.Wait;
+                teleportTarget = 0;
+                plugin.Decisions.Record("Currency run", "Teleport did not start", $"Still in territory {teleportFrom} after " +
+                    $"{(now - teleportAt).TotalSeconds:N0}s and nothing is casting; the teleport was interrupted, so it is sent again.");
+                return StepResult.Wait;
+            }
+            if (inFlight) return StepResult.Wait;
+            teleportTarget = 0;
+            return StepResult.Wait;
+        }
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null || Plugin.Condition[ConditionFlag.BetweenAreas]) return StepResult.Wait;
+        if (aethernetSent)
+        {
+            if (LifeBusy() || now - aethernetAt < TimeSpan.FromSeconds(3)) return StepResult.Wait;
+            aethernetSent = false; aethernetTried = true; ownsTravel = false;
+            plugin.Decisions.Record("Currency run", "Aethernet done", $"Lifestream finished. I am in territory {here}, " +
+                $"{Flat(player.Position, spot):N0} yalms from {what}.");
+        }
+        if (here == territory && (route?.Shard == null || aethernetTried || Flat(player.Position, spot) <= route.WalkFrom + NearEnough))
+        {
+            aethernetTried = false; aetheryteSince = null; teleportTries = 0;
+            return StepResult.Done;
+        }
+        if (route == null) throw new InvalidOperationException($"I know no way to {what} from here. Go there yourself and start again.");
+        if (aethernetTried)
+            throw new InvalidOperationException($"The aethernet did not bring me to {route.Shard!.Name}. Go to {what} yourself and start again.");
+
+        var inAethernet = route.Shard != null && (here == route.Teleport.Territory || here == route.Shard.Territory);
+        if (inAethernet && ActiveAetheryte() != 0)
+        {
+            if (LifeBusy()) return StepResult.Wait;
+            if (!plugin.Pacing.TryAcquire("Aethernet to " + route.Shard!.Name)) return StepResult.Wait;
+            var accepted = Plugin.PluginInterface.GetIpcSubscriber<uint, bool>("Lifestream.AethernetTeleportById").InvokeFunc(route.Shard.Id);
+            if (!accepted)
+            {
+                if (here != territory)
+                    throw new InvalidOperationException($"Lifestream refused the aethernet to {route.Shard.Name}. Go to {what} yourself and start again.");
+                aethernetTried = true;
+                plugin.Decisions.Record("Currency run", "Walking instead", $"Lifestream refused the aethernet to {route.Shard.Name}; I walk from here.");
+                return StepResult.Wait;
+            }
+            aethernetSent = true; aethernetAt = now; ownsTravel = true;
+            plugin.Decisions.Record("Currency run", "Aethernet", $"Asked Lifestream for the aethernet to {route.Shard.Name} " +
+                $"(aetheryte row {route.Shard.Id}), about {route.WalkFrom:N0} yalms from {what}.");
+            return StepResult.Wait;
+        }
+        if (here != route.Teleport.Territory && here != territory)
+        {
+            if (Plugin.Condition[ConditionFlag.InCombat] || Plugin.Condition[ConditionFlag.Casting]) return StepResult.Wait;
+            var telepo = Telepo.Instance();
+            if (telepo == null) throw new InvalidOperationException("The game's teleport is unavailable.");
+            telepo->UpdateAetheryteList();
+            var list = telepo->TeleportList;
+            TeleportInfo? entry = null;
+            for (var i = 0; i < list.Count; i++) if (list[i].AetheryteId == route.Teleport.Id) { entry = list[i]; break; }
+            if (entry is not { } target)
+                throw new InvalidOperationException($"You cannot teleport to {route.Teleport.Name}. Attune to it, or go to {what} yourself.");
+            if (teleportTries >= 3) throw new InvalidOperationException($"The teleport to {route.Teleport.Name} did not start after 3 attempts.");
+            if (!plugin.Pacing.TryAcquire("Teleport to " + route.Teleport.Name)) return StepResult.Wait;
+            teleportTarget = target.AetheryteId; teleportFrom = here; teleportAt = now; teleportTries++;
+            if (!telepo->Teleport(target.AetheryteId, target.SubIndex))
+            {
+                teleportTarget = 0;
+                throw new InvalidOperationException($"The game refused the teleport to {route.Teleport.Name}.");
+            }
+            plugin.Decisions.Record("Currency run", "Teleporting", $"To {route.Teleport.Name} (aetheryte {target.AetheryteId}) for " +
+                (target.IsFreeAetheryte ? "free" : $"{target.GilCost:N0} gil") + ", using the game's own teleport, on the way to " + what + ".");
+            return StepResult.Wait;
+        }
+        // In the right aethernet, but Lifestream sees no aetheryte in reach: walk to the nearest one and ask again.
+        if (inAethernet)
+        {
+            var walked = ReachAetheryte(4);
+            if (walked != StepResult.Done) return walked;
+            aetheryteSince ??= now;
+            if (now - aetheryteSince < TimeSpan.FromSeconds(5)) return StepResult.Wait;
+            if (here != territory)
+                throw new InvalidOperationException($"Lifestream sees no aetheryte here, so I cannot take the aethernet to {route.Shard!.Name}. " +
+                    $"Go to {what} yourself and start again.");
+            aethernetTried = true;
+            plugin.Decisions.Record("Currency run", "Walking instead", $"Lifestream sees no aetheryte in reach, so I walk to {what} from here.");
+            return StepResult.Wait;
+        }
+        throw new InvalidOperationException($"I am in territory {here} and know no way to {what} from here. Go there yourself and start again.");
+    }
+
+    /// <summary>Yalms. An NPC answers from about this far; a path that ends at a counter may stop a little short of it.</summary>
+    private const float NpcReach = 4, NpcReachAfterPath = 7;
+    private DateTimeOffset? pathIdleSince;
+    private int npcApproaches;
+
+    /// <summary>
+    /// Walks to an NPC of this zone and interacts with it until <paramref name="opened"/> says its window is up (M20c,
+    /// D-128). The NPC is found by its base id in the object table, which is the id the recordings showed for the
+    /// target (D-127); <paramref name="spot"/> is where it stands, for when it is too far away to be loaded.
+    /// </summary>
+    public unsafe StepResult OpenNpc(uint npcId, string name, Vector3? spot, Func<bool> opened)
+    {
+        if (opened())
+        {
+            StopMovement();
+            interacted = false; interactAttempts = 0; pathIdleSince = null; npcApproaches = 0;
+            return StepResult.Done;
+        }
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null) return StepResult.Wait;
+        var instead = $"Or stand beside {name} yourself, then start again.";
+        var npc = Plugin.ObjectTable.Where(o => o.ObjectKind == ObjectKind.EventNpc && o.BaseId == npcId && o.IsTargetable)
+            .OrderBy(o => Vector3.DistanceSquared(player.Position, o.Position)).FirstOrDefault();
+        var now = DateTimeOffset.UtcNow;
+        if (npc == null)
+        {
+            if (spot is { } known && Vector3.Distance(player.Position, known) > 8)
+            {
+                if (!ownsMovement) return Approach(known, name + "'s usual spot", instead);
+                // The NPC is too far away to be loaded: walk to where it stands. A path that ends early is started again.
+                if (PathBusy()) { pathIdleSince = null; return StepResult.Wait; }
+                pathIdleSince ??= now;
+                if (now - pathIdleSince < TimeSpan.FromMilliseconds(1500)) return StepResult.Wait;
+                if (++npcApproaches > 3)
+                    throw new InvalidOperationException($"The path to {name} ended {Vector3.Distance(player.Position, known):F0} yalms " +
+                        "from where the NPC stands. Go to the NPC yourself and start again.");
+                StopMovement(); pathIdleSince = null;
+                return StepResult.Wait;
+            }
+            Plugin.Log.Information($"[Travel] {name} is not near in territory {Plugin.ClientState.TerritoryType}. Nearest objects: {Nearby(player)}");
+            throw new InvalidOperationException(spot == null
+                ? $"I don't know where {name} stands yet. Walk near the NPC once, then start again."
+                : $"I can't see {name} near you. Go to the NPC yourself, then start again.");
+        }
+        var distance = Vector3.Distance(player.Position, npc.Position);
+        if (distance > NpcReach)
+        {
+            if (!ownsMovement) return Approach(npc.Position, name, instead);
+            // A path can end short of an NPC that stands behind a counter. When vnavmesh has been idle for a moment,
+            // interact from where the path ended, if that is near enough.
+            if (PathBusy()) { pathIdleSince = null; return StepResult.Wait; }
+            pathIdleSince ??= now;
+            if (now - pathIdleSince < TimeSpan.FromMilliseconds(1500)) return StepResult.Wait;
+            if (distance > NpcReachAfterPath)
+            {
+                // The first path went to where the game data puts the NPC. Walk again, to where it really stands.
+                if (++npcApproaches > 3)
+                    throw new InvalidOperationException($"The path to {name} ended {distance:F1} yalms away. " +
+                        "Stand beside the NPC and start again.");
+                StopMovement(); pathIdleSince = null;
+                return StepResult.Wait;
+            }
+        }
+        if (ownsMovement) { StopMovement(); stoppedAt = now; pathIdleSince = null; }
+        // The game ignores an interact sent while the character is still settling from pathfinding.
+        if (now - stoppedAt < TimeSpan.FromMilliseconds(750)) return StepResult.Wait;
+        if (!interacted || now - interactedAt > TimeSpan.FromSeconds(3))
+        {
+            var target = TargetSystem.Instance();
+            if (target == null || npc.Address == IntPtr.Zero) throw new InvalidOperationException($"{name} is unavailable.");
+            if (interactAttempts >= 4)
+                throw new InvalidOperationException($"{name} did not open a window after {interactAttempts} attempts " +
+                    $"(base={npc.BaseId}, {distance:F1}y away, last result {lastInteract}). Talk to the NPC by hand and start again.");
+            if (!plugin.Pacing.TryAcquire("Talk to " + name)) return StepResult.Wait;
+            interacted = true;
+            interactedAt = now;
+            interactAttempts++;
+            // The same documented entry points as for a market board (D-069, D-071), in the same order.
+            var obj = (GameObject*)npc.Address;
+            var how = interactAttempts switch
+            {
+                1 => "interact without the line-of-sight check",
+                2 => "target, then interact without the line-of-sight check",
+                3 => "interact with the line-of-sight check",
+                _ => "open object interaction",
+            };
+            switch (interactAttempts)
+            {
+                case 1: lastInteract = target->InteractWithObject(obj, false); break;
+                case 2: target->Target = obj; lastInteract = target->InteractWithObject(obj, false); break;
+                case 3: lastInteract = target->InteractWithObject(obj, true); break;
+                default: target->OpenObjectInteraction(obj); lastInteract = 0; break;
+            }
+            plugin.Decisions.Record("Currency run", "NPC interact", $"Attempt {interactAttempts} ({how}): result {lastInteract}; " +
+                $"{npc.Name.TextValue} base={npc.BaseId} at {distance:F1}y.");
+        }
+        return StepResult.Wait;
+    }
+
+    private static bool PathBusy() =>
+        Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning").InvokeFunc() ||
+        Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.SimpleMove.PathfindInProgress").InvokeFunc();
+
     /// <summary>Walks to a position with vnavmesh, once, and waits for it to arrive.</summary>
-    private StepResult Approach(Vector3 target, string what)
+    private StepResult Approach(Vector3 target, string what,
+        string instead = "Or walk there and open the market board yourself, then start again.")
     {
         if (ownsMovement) return StepResult.Wait;
-        if (!Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.Nav.IsReady").InvokeFunc()) return StepResult.Wait;
+        bool ready;
+        // Buy here walks too now (D-124) and does not check the companions first: say what is missing, not an IPC error.
+        try { ready = Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.Nav.IsReady").InvokeFunc(); }
+        catch (Exception ex) when (ex.GetType().Namespace == "Dalamud.Plugin.Ipc.Exceptions")
+        {
+            throw new InvalidOperationException($"Walking to {what} needs vnavmesh installed and enabled. " + instead);
+        }
+        if (!ready) return StepResult.Wait;
         if (Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning").InvokeFunc() ||
             Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.SimpleMove.PathfindInProgress").InvokeFunc())
             throw new InvalidOperationException("vnavmesh is already busy.");
@@ -357,8 +639,18 @@ public sealed class Travel(Plugin plugin)
             (plugin.Configuration.BoardSpots.ContainsKey(territory) ? "one already is." : "none is yet."));
     }
 
+    /// <summary>
+    /// A board the player opened by hand, outside any run (M18e, D-123): its position is learned the same way, so a
+    /// route can travel without a first buy at a board. Only a board within reach counts, since the window is open
+    /// because the player is standing at one. Reads the object table; nothing is targeted or interacted with.
+    /// </summary>
+    public void RememberOpenedBoard() => Remember(OpenedByHandReach);
+
+    /// <summary>Yalms. A board farther away than this is not taken to be the one the player opened.</summary>
+    private const float OpenedByHandReach = 10;
+
     /// <summary>Records where the board we just opened stands, so the same city on another world can be reached.</summary>
-    private void Remember()
+    private void Remember(float? within = null)
     {
         var player = Plugin.ObjectTable.LocalPlayer;
         var territory = Plugin.ClientState.TerritoryType;
@@ -366,6 +658,7 @@ public sealed class Travel(Plugin plugin)
         var board = Plugin.ObjectTable.Where(o => BoardIds.Contains(o.BaseId))
             .OrderBy(o => Vector3.DistanceSquared(player.Position, o.Position)).FirstOrDefault();
         if (board == null) return;
+        if (within is { } reach && Vector3.Distance(player.Position, board.Position) > reach) return;
         var spots = plugin.Configuration.BoardSpots;
         if (spots.TryGetValue(territory, out var known) &&
             Vector3.Distance(new(known.X, known.Y, known.Z), board.Position) < 5) return;
@@ -400,5 +693,8 @@ public sealed class Travel(Plugin plugin)
         interactAttempts = 0;
         cityHopSent = false;
         teleportTarget = 0;
+        pathIdleSince = null;
+        npcApproaches = 0;
+        aethernetSent = false; aethernetTried = false; aetheryteSince = null; teleportTries = 0;
     }
 }

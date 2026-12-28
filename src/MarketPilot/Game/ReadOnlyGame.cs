@@ -37,6 +37,16 @@ public sealed class ReadOnlyGame : IDisposable
     /// <summary>The crystal container, kept apart from <see cref="Inventory"/> so selling still sees only the main bags.</summary>
     public InventoryRow[] Crystals { get; private set; } = [];
 
+    /// <summary>The Armoury Chest, for held-stock counts only: selling never lists from it (D-130).</summary>
+    public InventoryRow[] Armoury { get; private set; } = [];
+
+    private static readonly GameInventoryType[] ArmouryTabs =
+    [
+        GameInventoryType.ArmoryMainHand, GameInventoryType.ArmoryOffHand, GameInventoryType.ArmoryHead, GameInventoryType.ArmoryBody,
+        GameInventoryType.ArmoryHands, GameInventoryType.ArmoryLegs, GameInventoryType.ArmoryFeets, GameInventoryType.ArmoryEar,
+        GameInventoryType.ArmoryNeck, GameInventoryType.ArmoryWrist, GameInventoryType.ArmoryRings, GameInventoryType.ArmorySoulCrystal,
+    ];
+
     /// <summary>Last saddlebag and retainer stock (D-089). Read-only captures; never opens anything.</summary>
     public StockStore Stock { get; }
     private DateTimeOffset nextStockSave;
@@ -142,7 +152,7 @@ public sealed class ReadOnlyGame : IDisposable
             comparisonCancellation?.Cancel();
             characterId = current;
             world = current == 0 ? "" : Worlds.HomeName;
-            Inventory = []; Crystals = []; retainers.Clear(); markets.Clear(); activeRetainer = 0;
+            Inventory = []; Crystals = []; Armoury = []; retainers.Clear(); markets.Clear(); activeRetainer = 0;
             SaddlebagLive = false; pendingRetainerStock = null; stockLogged.Clear();
             InventoryReadAt = null; readFailed = false;
             ComparisonStatus = "Market comparisons not requested for this character.";
@@ -197,7 +207,8 @@ public sealed class ReadOnlyGame : IDisposable
     public StockBreakdown StockOf(uint itemId, bool hq, StockOptions options) => StockCount.Of(itemId, hq,
         Inventory.Where(r => r.ItemId == itemId && r.Hq == hq).Sum(r => (long)r.Quantity),
         Crystals.Where(r => r.ItemId == itemId && r.Hq == hq).Sum(r => (long)r.Quantity),
-        Stock.For(characterId), options, DateTimeOffset.UtcNow);
+        Stock.For(characterId), options, DateTimeOffset.UtcNow,
+        Armoury.Where(r => r.ItemId == itemId && r.Hq == hq).Sum(r => (long)r.Quantity));
 
     /// <summary>The saddlebag and retainer part only, which a buy run fixes at start.</summary>
     public long StoredStockOf(uint itemId, bool hq, StockOptions options) =>
@@ -298,6 +309,7 @@ public sealed class ReadOnlyGame : IDisposable
                     rows.Add(new(info.Id, info.Name, item.IsHq, item.Quantity, type.ToString(), item.InventorySlot));
         Inventory = rows.ToArray();
         Crystals = Rows(GameInventoryType.Crystals).ToArray();
+        Armoury = ArmouryTabs.SelectMany(Rows).ToArray();
         InventoryReadAt = DateTimeOffset.UtcNow;
         CaptureSaddlebag();
 
@@ -415,6 +427,7 @@ public sealed class ReadOnlyGame : IDisposable
         Plugin.MarketBoard.TaxRatesReceived -= OnTaxRates;
         SaveNotices();
         if (Roster.Dirty) Roster.Save();
+        if (Stock.Dirty) Stock.Save(); // up to ten seconds of readings used to be lost on unload (D-130)
         comparisonCancellation?.Cancel();
         var cancellation = comparisonCancellation;
         // Observe a pending cancellation/failure without running game code after unload.

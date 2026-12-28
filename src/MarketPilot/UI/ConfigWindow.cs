@@ -10,6 +10,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using MarketPilot.Core.Config;
+using MarketPilot.Core.Tasks;
 using MarketPilot.Game;
 
 namespace MarketPilot.UI;
@@ -47,7 +48,7 @@ public sealed class ConfigWindow : ThemedWindow
     public override void Draw()
     {
         changed = false;
-        StatusStrip();
+        using (Theme.Card("##settingsHeader")) StatusStrip();
         using (var tabs = ImRaii.TabBar("##settingsTabs"))
         {
             if (tabs.Success)
@@ -68,6 +69,8 @@ public sealed class ConfigWindow : ThemedWindow
     {
         using var tab = ImRaii.TabItem(label);
         if (!tab.Success) return;
+        using var body = ImRaii.Child("##body" + label); // the strip above, and its STOP, stay in view (D-132)
+        if (!body.Success) return;
         ImGui.Spacing();
         draw();
     }
@@ -76,20 +79,20 @@ public sealed class ConfigWindow : ThemedWindow
     private void StatusStrip()
     {
         var s = plugin.Settings.Selling;
-        ImGui.TextUnformatted("Selling:");
-        ImGui.SameLine();
-        Theme.Pill(s.SellingEnabled ? "On" : "Off", s.SellingEnabled ? Tone.Success : Tone.Neutral);
-        Divider();
-        ImGui.TextUnformatted("AutoRetainer: " + (s.DuringAutoRetainerRetainers ? "selling on its turns" : "off"));
-        Divider();
-        ImGui.TextUnformatted($"Pace {plugin.Settings.ActionIntervalMilliseconds / 1000f:0.0}s");
-
         var (status, detail) = MainWindow.Status(plugin);
-        ImGui.TextUnformatted("Status:");
+        var stop = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - stopWidth;
+        var gap = ImGui.GetStyle().ItemSpacing.X;
+        ImGui.AlignTextToFramePadding();
+        Theme.Pill(s.SellingEnabled ? "Selling on" : "Selling off", s.SellingEnabled ? Tone.Success : Tone.Neutral);
         ImGui.SameLine();
-        Theme.Pill(status, MainWindow.StatusTone(status));
+        Theme.Pill(s.DuringAutoRetainerRetainers ? "AutoRetainer on" : "AutoRetainer off", s.DuringAutoRetainerRetainers ? Tone.Success : Tone.Neutral);
+        ImGui.SameLine();
+        Theme.Pill($"Pace {plugin.Settings.ActionIntervalMilliseconds / 1000f:0.0}s", Tone.Neutral);
+        ImGui.SameLine();
+        Theme.Pill(status, MainWindow.StatusTone(status), Math.Max(Theme.PillWidth("Halted"), stop - gap - ImGui.GetCursorPosX()));
         if (detail != null) Tip(detail);
-        ImGui.SameLine(ImGui.GetContentRegionMax().X - ImGui.GetFrameHeight());
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), stop));
         if (plugin.Halt.IsHalted)
         {
             if (ImGuiComponents.IconButton("configResume", FontAwesomeIcon.Undo)) plugin.Resume();
@@ -99,15 +102,18 @@ public sealed class ConfigWindow : ThemedWindow
         {
             // Immediate halt stays reachable from every window, even when idle (a loop may be scheduled).
             if (Theme.DangerIconButton("configStop", FontAwesomeIcon.Stop)) plugin.EmergencyStop("Stop button in settings");
+            stopWidth = ImGui.GetItemRectSize().X;
             Tip("STOP: halt immediately.");
         }
         foreach (var error in s.Validate())
         {
             using var red = ImRaii.PushColor(ImGuiCol.Text, Theme.Danger);
-            ImGui.TextWrapped("! " + error);
+            ImGui.TextWrapped(error);
         }
-        ImGui.Separator();
     }
+
+    /// <summary>How wide the strip's button was when last drawn, so it can end at the right edge.</summary>
+    private float stopWidth;
 
     private void DrawSelling()
     {
@@ -151,12 +157,19 @@ public sealed class ConfigWindow : ThemedWindow
     {
         var s = plugin.Settings.Selling;
         ImGui.TextWrapped("Prices come from live listings compared in game plus in-game sale history, with Universalis " +
-            "history as a fallback. No credible history means the item is skipped; your per-item minimum and maximum always win.");
+            "history as a fallback. No credible history means the item is skipped; a per-item minimum or maximum you type always wins.");
         ImGui.Spacing();
         using (var grid = Grid("##pricingGrid"))
         {
             if (grid.Success)
             {
+                changed |= Row("Automatic minimum price",
+                    "On: a Sell List entry with no minimum price typed still sells. Each run works its floor out: 20% " +
+                    "under the recent sales reference, and never so low that an NPC would have paid you more. It needs " +
+                    "3 recent sales that agree, or the item is skipped and named in chat. The floor moves with the " +
+                    "market, so type a minimum price for anything you will not sell below a fixed price.\n" +
+                    "Off: an entry with no minimum price is skipped and logged.",
+                    () => Widgets.Bool("##automaticMin", s.AutomaticMinPrice, v => s.AutomaticMinPrice = v));
                 changed |= Row("Default strategy",
                     "History band: price inside a band around recent filtered sales. Ignore bulk: also discard " +
                     "large-stack dumps before choosing the ask to undercut. Per-item overrides live on the Sell List.",
@@ -189,9 +202,10 @@ public sealed class ConfigWindow : ThemedWindow
                     () => Widgets.Bool("##ownListings", s.DontUndercutOwnListings, v => s.DontUndercutOwnListings = v));
             }
         }
-        Reset("pricing", "Resets strategy, undercut, sample size, reprice threshold and interval, reference ceiling and own-listing protection.", () =>
+        Reset("pricing", "Resets the automatic minimum, strategy, undercut, sample size, reprice threshold and interval, reference ceiling and own-listing protection.", () =>
         {
             var d = new SellingSettings();
+            s.AutomaticMinPrice = d.AutomaticMinPrice;
             s.DefaultStrategy = d.DefaultStrategy;
             s.DefaultUndercut = d.DefaultUndercut;
             s.HistorySampleSize = d.HistorySampleSize;
@@ -312,7 +326,8 @@ public sealed class ConfigWindow : ThemedWindow
         // Moved here from the Buy List tab (D-051): settings in one window, items and run controls on their tab.
         var b = plugin.Settings.Buying;
         ImGui.TextWrapped("Buys whole stacks from live game listings, never more than the requested quantity. Budgets " +
-            "include market tax; travel fees are separate. A zero cap prevents buying. Items and the run buttons are on the Buy List tab.");
+            "include market tax; travel fees are separate. Every run has a budget: the figure you approve after Shop, or the " +
+            "saved one for Buy here. Items and the run buttons are on the Buy List tab.");
         // Sections, so the longest tab reads in parts (D-111).
         Theme.Section("Spending");
         using (var grid = Grid("##buyingSpending"))
@@ -320,15 +335,23 @@ public sealed class ConfigWindow : ThemedWindow
             if (grid.Success)
             {
                 changed |= Row("Buying enabled",
-                    "Master switch for buy runs. Off means /taru buy and the Buy List's run button do nothing.",
+                    "Master switch for buy runs. Off means no buy run starts: not from Shop, Buy here or /taru buy.",
                     () => Widgets.Bool("##buyingEnabled", b.Enabled, v => b.Enabled = v));
                 changed |= Row("Maximum spend per run",
-                    "Hard gil ceiling for one buy run, tax included. 0 prevents buying entirely. Per-item caps on the " +
-                    "Buy List apply on top of this.",
+                    "Your saved limit for one buy run, tax included. Shop never proposes or accepts a run budget above " +
+                    "it, and Buy here runs on it. 0 means no saved limit: Shop asks you to approve a budget for each " +
+                    "run, and Buy here does not run. Per-item caps on the Buy List apply on top of this.",
                     () => Widgets.OptionalGil("##buySpend", b.MaxSpendPerRun, v => b.MaxSpendPerRun = v ?? 0));
+                changed |= Row("Budget headroom (%)",
+                    "Shop adds this much to the estimated cost of your list when it proposes a run budget, because " +
+                    "prices on the live board differ from Universalis data. You see the whole figure and approve it " +
+                    "before anything is bought. 0 proposes the estimate alone.",
+                    () => Widgets.Int("##budgetHeadroom", b.BudgetHeadroomPercent, v => b.BudgetHeadroomPercent = v,
+                        0, ShopApproval.MaxHeadroomPercent));
                 changed |= Row("Let the final stack go over budget",
-                    "When one more stack would complete an item's order, that stack may go past the maximum spend per " +
-                    "run, once per run, if the item has a price ceiling or budget of its own (automatic limits always " +
+                    "When one more stack would complete an item's order, that stack may go past the run budget (the " +
+                    "figure you approved, or the saved one for Buy here), once per run, if the item has a price " +
+                    "ceiling or budget of its own (automatic limits always " +
                     "do). The ceiling, the " +
                     "item's budget, NPC prices, your gil and bag space still apply. It is logged and said in chat every " +
                     "time it happens.",
@@ -381,15 +404,14 @@ public sealed class ConfigWindow : ThemedWindow
                     "Worlds under the line are dropped and their items bought here instead.",
                     () => Widgets.Int("##minSaving", (int)b.MinWorldSavingGil,
                         v => b.MinWorldSavingGil = (uint)Math.Max(0, v), 0, 10_000_000));
-                changed |= Row("Visit selected worlds",
-                    "Manual mode: travel to every world ticked below, in order, whatever the prices. A route planned " +
-                    "from Scan prices ignores this and goes where the data centre is cheapest; the ticks then only " +
-                    "restrict which worlds it may choose. Lifestream and vnavmesh must be installed either way.",
+                changed |= Row("Only visit ticked worlds",
+                    "A route from Shop goes where your data centre is cheapest. Turn this on to limit it to the worlds " +
+                    "ticked below; it then says what the other worlds would have saved. Lifestream and vnavmesh must " +
+                    "be installed for any route that travels.",
                     () => Widgets.Bool("##crossWorld", b.CrossWorld, v => b.CrossWorld = v));
                 // Shown with world visits off too: an approved route that travels also returns home (D-117).
                 changed |= Row("Return home when complete",
-                    "Travel back to your home world once a run that travelled finishes, whether it followed an " +
-                    "approved route or visited ticked worlds.",
+                    "Travel back to your home world once a route that travelled finishes.",
                     () => Widgets.Bool("##returnHome", b.ReturnHome, v => b.ReturnHome = v));
                 changed |= Row("Lifestream command on arrival (optional)",
                     "A fallback only. AutoTataru first uses the game's own teleport to reach a city whose board it " +
@@ -409,7 +431,7 @@ public sealed class ConfigWindow : ThemedWindow
         {
             ImGui.Spacing();
             var dataCentre = Worlds.DataCentre;
-            ImGui.TextUnformatted($"{(dataCentre.Length > 0 ? dataCentre : "Data centre")} worlds to visit " +
+            ImGui.TextUnformatted($"{(dataCentre.Length > 0 ? dataCentre : "Data centre")} worlds a route may visit " +
                 "(none ticked = the whole data centre may be considered)");
             // Each data centre keeps its own ticks (M15); on another one, visits wait until the player is home.
             if (Worlds.Visiting)
@@ -437,6 +459,7 @@ public sealed class ConfigWindow : ThemedWindow
             var d = new BuyingSettings();
             b.Enabled = d.Enabled;
             b.MaxSpendPerRun = d.MaxSpendPerRun;
+            b.BudgetHeadroomPercent = d.BudgetHeadroomPercent;
             b.CrossWorld = d.CrossWorld;
             b.ReturnHome = d.ReturnHome;
             b.VendorItemsOnMarket = d.VendorItemsOnMarket;
@@ -470,7 +493,7 @@ public sealed class ConfigWindow : ThemedWindow
     private void DrawPlugins()
     {
         ImGui.TextWrapped("Plugins that pair well with AutoTataru. Nothing here is needed to sell on your own world. " +
-            "Status is read from Dalamud's installed-plugin list; AutoTataru never installs or changes another plugin.");
+            "Status is read from Dalamud's installed-plugin list; \"Get it\" opens the right Dalamud window, and you install it there.");
         ImGui.Spacing();
         companions.DrawTable();
         ImGui.Spacing();
@@ -519,6 +542,5 @@ public sealed class ConfigWindow : ThemedWindow
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip(plugin.RunActive ? LockedTip : tip);
     }
 
-    private static void Divider() { ImGui.SameLine(); ImGui.TextDisabled("|"); ImGui.SameLine(); }
     private static void Tip(string text) { if (ImGui.IsItemHovered()) ImGui.SetTooltip(text); }
 }

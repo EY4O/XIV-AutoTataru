@@ -5,7 +5,6 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -44,10 +43,18 @@ public sealed class MainWindow : ThemedWindow
         sellList.Select(itemId, characterList);
     }
 
+    /// <summary>Opens the window on the Buy List, for /taru shop (M18e, D-123).</summary>
+    public void ShowBuyList()
+    {
+        IsOpen = true;
+        selectBuyListTab = true;
+    }
+
+    private bool selectBuyListTab;
+
     public override void Draw()
     {
-        DrawStatusBar();
-        ImGui.Separator();
+        using (Theme.Card("##header")) DrawStatusBar();
         var guide = plugin.GettingStarted;
         guide.DrawChecklist();
 
@@ -88,31 +95,30 @@ public sealed class MainWindow : ThemedWindow
     private void DrawTabs(GettingStarted guide)
     {
         // A tab asked for by the Sell List editor jump or the checklist's "Show me" is selected once.
-        var requested = selectSellListTab ? "Sell List" : guide.RequestedTab;
+        var requested = selectSellListTab ? "Sell List" : selectBuyListTab ? "Buy List" : guide.RequestedTab;
         selectSellListTab = false;
+        selectBuyListTab = false;
         guide.RequestedTab = null;
         ImGuiTabItemFlags Flags(string tab) => tab == requested ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
 
-        // Order chosen by the user 2026-09-22. Each tab opens with its one-time tip for guided players (D-102).
-        using (var tab = ImRaii.TabItem("Retainers", Flags("Retainers")))
-            if (tab.Success) { guide.DrawTip("Retainers"); marketTabs.DrawRetainers(); }
-        using (var tab = ImRaii.TabItem("Sell List", Flags("Sell List")))
-            if (tab.Success) { guide.DrawTip("Sell List"); sellList.Draw(); }
-        using (var tab = ImRaii.TabItem("Buy List", Flags("Buy List")))
-            if (tab.Success) { guide.DrawTip("Buy List"); buyList.Draw(); }
-        using (var tab = ImRaii.TabItem("Inventory", Flags("Inventory")))
-            if (tab.Success) { guide.DrawTip("Inventory"); marketTabs.DrawInventory(); }
-        using (var tab = ImRaii.TabItem("Sale History", Flags("Sale History")))
-            if (tab.Success) { guide.DrawTip("Sale History"); marketTabs.DrawHistory(); }
-        using (var tab = ImRaii.TabItem("Decision Log", Flags("Decision Log")))
-            if (tab.Success)
-            {
-                guide.Tick(Core.Onboarding.ChecklistItem.DecisionLog);
-                guide.DrawTip("Decision Log");
-                decisionLog.Draw();
-            }
-        using (var tab = ImRaii.TabItem("About", Flags("About")))
-            if (tab.Success) DrawAbout();
+        // Order chosen by the user 2026-09-22. Each tab opens with its one-time tip for guided players (D-102). Only the
+        // tab's own content scrolls: the header, and STOP with it, always stays in view (D-132).
+        void Tab(string name, Action draw)
+        {
+            using var tab = ImRaii.TabItem(name, Flags(name));
+            if (!tab.Success) return;
+            using var body = ImRaii.Child("##body" + name);
+            if (!body.Success) return;
+            guide.DrawTip(name);
+            draw();
+        }
+        Tab("Retainers", marketTabs.DrawRetainers);
+        Tab("Sell List", sellList.Draw);
+        Tab("Buy List", buyList.Draw);
+        Tab("Inventory", marketTabs.DrawInventory);
+        Tab("Sale History", marketTabs.DrawHistory);
+        Tab("Decision Log", () => { guide.Tick(Core.Onboarding.ChecklistItem.DecisionLog); decisionLog.Draw(); });
+        Tab("About", DrawAbout);
     }
 
     /// <summary>
@@ -186,7 +192,7 @@ public sealed class MainWindow : ThemedWindow
         }
     }
 
-    private const string RepoUrl = "https://ey4o.github.io/XIV-Plugins/";
+    private const string RepoUrl = "https://xiv.eternalpose.io/";
     private const string SourceUrl = "https://github.com/EY4O/XIV-AutoTataru";
 
     /// <summary>Extra vertical space around the About icon.</summary>
@@ -207,8 +213,14 @@ public sealed class MainWindow : ThemedWindow
     private void DrawStatusBar()
     {
         var character = plugin.CurrentCharacter;
-        ImGui.Text(character is { } c ? $"{c.Name} - {Plugin.PlayerState.CurrentWorld.Value.Name.ExtractText()}" : "Not logged in");
-        Divider();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(character is { } c ? c.Name : "Not logged in");
+        if (character != null)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled(Plugin.PlayerState.CurrentWorld.Value.Name.ExtractText());
+        }
+        Gap();
 
         var selling = plugin.Settings.Selling.SellingEnabled;
         if (ImGui.Checkbox("Selling##headerSelling", ref selling)) { plugin.Settings.Selling.SellingEnabled = selling; plugin.MarkDirty(); }
@@ -225,20 +237,20 @@ public sealed class MainWindow : ThemedWindow
                 ? "On: after AutoRetainer finishes each retainer, AutoTataru sells on it, then hands back. " +
                   "Manual Sell All and Sales Loop are blocked while on."
                 : "Off: AutoRetainer runs without AutoTataru.");
-        Divider();
+        Gap();
 
+        // The buttons keep one place at the right edge, so STOP never moves while the status text changes; a status too
+        // long for the room left is cut, with the whole of it on hover (D-132).
         var (status, detail) = Status(plugin);
-        // Reserve the width of the longest status so the STOP/Resume icon never moves while status text changes.
-        var statusStart = ImGui.GetCursorPosX();
         var style = ImGui.GetStyle();
-        var statusWidth = ImGui.CalcTextSize("Status:").X + style.ItemSpacing.X +
-            Theme.PillWidth("Looping — next run at 00:00:00") + style.ItemSpacing.X;
-        ImGui.Text("Status:");
-        ImGui.SameLine();
-        Theme.Pill(status, StatusTone(status));
+        var stopGap = 24 * ImGuiHelpers.GlobalScale;
+        var controls = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - headerControls;
+        Theme.Pill(status, StatusTone(status), Math.Max(Theme.PillWidth("Halted"), controls - style.ItemSpacing.X - ImGui.GetCursorPosX()));
         if (detail != null) Tip(detail);
-        ImGui.SameLine(statusStart + statusWidth);
-        var busy = plugin.RetainerRuns.Running || plugin.Selling.Running || plugin.Buying.Running;
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), controls));
+        var controlsStart = ImGui.GetCursorScreenPos().X;
+        var busy = plugin.RetainerRuns.Running || plugin.Selling.Running || plugin.Buying.Running || plugin.CurrencyRuns.Running;
         ImGui.BeginDisabled(busy || plugin.Halt.IsHalted || plugin.AutoRetainer.BlocksManualRuns);
         if (Theme.PrimaryIconButton("headerSellAll", FontAwesomeIcon.Play)) plugin.RetainerRuns.Start();
         ImGui.EndDisabled();
@@ -247,7 +259,7 @@ public sealed class MainWindow : ThemedWindow
                 plugin.Halt.IsHalted ? "Sell All: clear Halt first." : busy ? "Sell All: a run is already active." :
                 "Sell All: observe, then sell on every available retainer (open the bell's retainer list first).");
         // Deliberate gap so STOP is not pressed by accident when reaching for Sell All.
-        ImGui.SameLine(0, 24 * ImGuiHelpers.GlobalScale);
+        ImGui.SameLine(0, stopGap);
         if (plugin.Halt.IsHalted)
         {
             if (ImGuiComponents.IconButton("headerResume", FontAwesomeIcon.Undo)) plugin.Resume();
@@ -259,9 +271,9 @@ public sealed class MainWindow : ThemedWindow
             if (Theme.DangerIconButton("headerStop", FontAwesomeIcon.Stop)) plugin.EmergencyStop("Stop button in main window");
             Tip("STOP: halt immediately.");
         }
-        Divider();
-
+        ImGui.SameLine();
         if (ImGuiComponents.IconButton("headerSettings", FontAwesomeIcon.Cog)) plugin.ToggleConfigUi();
+        headerControls = ImGui.GetItemRectMax().X - controlsStart;
         Tip("AutoTataru settings.");
 
         if (plugin.AutoRetainer.BlocksManualRuns)
@@ -278,6 +290,7 @@ public sealed class MainWindow : ThemedWindow
         if (plugin.AutoRetainerRetainers.Pending) return ("AutoRetainer turn", plugin.AutoRetainerRetainers.Status);
         if (plugin.AutoRetainer.Pending) return ("AutoRetainer handoff", plugin.AutoRetainer.Status);
         if (plugin.Buying.Running) return ("Running buying/travel", plugin.Buying.Status);
+        if (plugin.CurrencyRuns.Running) return ("Running currency shop", plugin.CurrencyRuns.Status);
         if (plugin.RetainerRuns.Running)
             return plugin.RetainerRuns.Status.StartsWith("Next run", StringComparison.Ordinal)
                 ? ("Looping — " + plugin.RetainerRuns.Status.ToLowerInvariant(), null)
@@ -295,6 +308,9 @@ public sealed class MainWindow : ThemedWindow
         _ => Tone.Accent,
     };
 
-    private static void Divider() { ImGui.SameLine(); ImGui.TextDisabled("|"); ImGui.SameLine(); }
+    /// <summary>How wide the header's buttons were when last drawn, so they can end at the right edge.</summary>
+    private float headerControls;
+
+    private static void Gap() => ImGui.SameLine(0, 18 * ImGuiHelpers.GlobalScale);
     private static void Tip(string text) { if (ImGui.IsItemHovered()) ImGui.SetTooltip(text); }
 }

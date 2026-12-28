@@ -6,5 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- The build folder's own path would otherwise be written into the DLL and pdb that players download. -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../'))=/AutoTataru/</PathMap>
   </PropertyGroup>
 </Project>

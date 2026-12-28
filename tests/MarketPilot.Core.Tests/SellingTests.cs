@@ -215,6 +215,109 @@ public class SellingTests
         Assert.Null(Next());
         Assert.Equal(10, stock.Where(s => s.Hq != exactHq).Sum(s => s.Quantity));
     }
+    // D-121: a sell run plans one item and quality at a time, straight after its comparison.
+    private static MarketSnapshot MarketFor(uint id) => Market() with { Data = Market().Data with { ItemID = id } };
+    private static readonly HashSet<string> Own = new(StringComparer.OrdinalIgnoreCase) { "Mine" };
+
+    [Fact] public void RestrictedPlan_ReturnsOnlyThatItem_AndLeavesTheOthersUntouched()
+    {
+        var first = Item(); first.MinPrice = null; // sorts first, and would log a missing-floor skip
+        var second = Item(); second.ItemId = 43; second.ItemName = "Other";
+        var logged = new List<string>(); var skipped = new HashSet<(uint, bool)>();
+        var action = SellingPlan.Next([first, second], new(), [new(0, 1, 42, false, 8), new(0, 2, 43, false, 8)], [], [],
+            new Dictionary<(uint, bool), MarketSnapshot> { [(42, false)] = Market(), [(43, false)] = MarketFor(43) },
+            "Gilgamesh", Own, Now, skipped, (_, reason) => logged.Add(reason), only: (43, false));
+        Assert.Same(second, Assert.IsType<SellAction>(action).Item);
+        Assert.Equal(2, action.SourceSlot);
+        Assert.Empty(logged);
+        Assert.Empty(skipped);
+    }
+
+    [Fact] public void ItemByItem_GivesTheSameActionsInTheSameOrderAsOnePass()
+    {
+        SellItem Entry(uint id, string name, int priority) => new()
+        { ItemId = id, ItemName = name, Priority = priority, MinPrice = 80, StackSize = 3, MaxListings = 2 };
+        SellItem[] entries = [Entry(42, "Example", 10), Entry(43, "Urgent", 0)];
+        var markets = new Dictionary<(uint, bool), MarketSnapshot> { [(42, false)] = Market(), [(43, false)] = MarketFor(43) };
+        List<(uint Item, bool Hq, int Quantity, uint Price, int Slot)> Run((uint, bool)?[] order)
+        {
+            var stock = new List<StockSlot> { new(0, 0, 42, false, 8), new(0, 1, 43, false, 8) };
+            var listed = new List<RetainerListing>(); var skipped = new HashSet<(uint, bool)>();
+            var done = new List<(uint, bool, int, uint, int)>();
+            foreach (var only in order)
+                while (SellingPlan.Next(entries, new(), stock, listed, listed, markets, "Gilgamesh", Own, Now, skipped,
+                           (_, _) => { }, only: only) is { } action)
+                {
+                    done.Add((action.Item.ItemId, action.Hq, action.Quantity, action.Price, action.MarketSlot));
+                    // What the game does when the listing is confirmed: the stack shrinks and a market slot fills.
+                    var source = stock.FindIndex(s => s.Container == action.Container && s.Slot == action.SourceSlot);
+                    stock[source] = stock[source] with { Quantity = stock[source].Quantity - action.Quantity };
+                    listed.Add(new(action.Item.ItemId, action.Item.ItemName, action.Hq, action.Quantity, action.Price, 1,
+                        "Mine", (uint)action.MarketSlot, Now, Now));
+                }
+            return done;
+        }
+        var onePass = Run(new (uint, bool)?[] { null });
+        // The order the run compares in: priority, then name, NQ before HQ.
+        var itemByItem = Run(new (uint, bool)?[] { (43, false), (43, true), (42, false), (42, true) });
+        Assert.Equal([(43u, false, 3, 94u, 0), (43u, false, 3, 94u, 1), (42u, false, 3, 94u, 2), (42u, false, 3, 94u, 3)], onePass);
+        Assert.Equal(onePass, itemByItem);
+    }
+
+    [Fact] public void ExpiredLiveQuote_IsSkippedWithItsReason_WhileAFreshOneLists()
+    {
+        // Why the order matters: a comparison older than five minutes prices nothing.
+        SellAction? Next(DateTimeOffset capturedAt, List<string> logged) => SellingPlan.Next([Item()], new(),
+            [new(0, 2, 42, false, 8)], [], [], new Dictionary<(uint, bool), MarketSnapshot>(), "Gilgamesh", Own, Now,
+            new HashSet<(uint, bool)>(), (_, reason) => logged.Add(reason),
+            new Dictionary<(uint, bool), LiveMarketQuote> { [(42, false)] = new(42, false, "Gilgamesh", capturedAt,
+                [new(95, 1, false, RetainerID: "9")], Market().Data.RecentHistory!, []) }, only: (42, false));
+        var fresh = new List<string>(); var expired = new List<string>();
+        Assert.Equal(94u, Assert.IsType<SellAction>(Next(Now.AddSeconds(-20), fresh)).Price);
+        Assert.Empty(fresh);
+        Assert.Null(Next(Now.AddMinutes(-6), expired));
+        Assert.Contains("Live comparison expired", Assert.Single(expired));
+    }
+
+    [Fact] public void RestrictedPlan_KeepsTheAnyReserveBesideAnExactOverride()
+    {
+        var any = Item(); any.Quality = ItemQuality.Any; any.Reserve = 10; any.MaxListings = 10;
+        var exact = Item(); exact.Quality = ItemQuality.HqOnly; exact.Reserve = 0; exact.MaxListings = 10;
+        var hqMarket = Market() with { Data = Market().Data with {
+            Listings = Market().Data.Listings!.Select(l => l with { Hq = true }).ToArray(),
+            RecentHistory = Market().Data.RecentHistory!.Select(s => s with { Hq = true }).ToArray() } };
+        var stock = new List<StockSlot> { new(0, 0, 42, false, 10), new(0, 1, 42, true, 10) };
+        var markets = new Dictionary<(uint, bool), MarketSnapshot> { [(42, false)] = Market(), [(42, true)] = hqMarket };
+        var skipped = new HashSet<(uint, bool)>();
+        SellAction? Next(bool hq) => SellingPlan.Next([any, exact], new(), stock, [], [], markets, "Gilgamesh", Own, Now,
+            skipped, (_, _) => { }, only: (42, hq));
+        var action = Assert.IsType<SellAction>(Next(true));
+        Assert.Same(exact, action.Item); Assert.Equal(10, action.Quantity);
+        stock.RemoveAll(s => s.Hq);
+        Assert.Null(Next(true));
+        Assert.Null(Next(false)); // the ten NQ are the Any entry's whole reserve
+    }
+
+    [Fact] public void RestrictedPlan_SaysOnceWhyNoNewStackGoesUp()
+    {
+        var full = Enumerable.Range(0, 20).Select(n => new RetainerListing((uint)(1000 + n), "Filler", false, 1, 100, 1,
+            "Mine", (uint)n, Now, Now)).ToArray();
+        var elsewhere = new RetainerListing(42, "Example", false, 1, 100, 2, "Mine", 0, Now, Now);
+        foreach (var (current, all, expected) in new[]
+                 {
+                     (full, full, "20 market slots are full"),
+                     (Array.Empty<RetainerListing>(), new[] { elsewhere }, "1 of the 1 allowed listings"),
+                 })
+        {
+            var logged = new List<string>(); var notes = new HashSet<(uint, bool)>(); var skipped = new HashSet<(uint, bool)>();
+            for (var pass = 0; pass < 2; pass++)
+                Assert.Null(SellingPlan.Next([Item()], new(), [new(0, 2, 42, false, 8)], current, all,
+                    new Dictionary<(uint, bool), MarketSnapshot> { [(42, false)] = Market() }, "Gilgamesh", Own, Now, skipped,
+                    (_, reason) => logged.Add(reason), listingNotes: notes, only: (42, false)));
+            Assert.Contains(expected, Assert.Single(logged));
+        }
+    }
+
     [Fact] public void Runner_HaltThenResumeNeverResumesOldRun()
     {
         var halt = new HaltSwitch(); var runner = new TaskRunner(halt); var calls = 0;

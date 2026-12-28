@@ -216,6 +216,112 @@ public class LiveSellingPriceTests
         Assert.False(action.Reprice); Assert.Equal(3188u, action.Price);
     }
 
+    // D-122: an entry with no typed minimum sells on a floor the run works out.
+    private static SellItem NoMinimum() => new() { ItemId = 42, StackSize = 1 };
+
+    [Fact] public void AutomaticMinimum_IsTheHistoryLowerBound_FromThreeSalesThatAgree()
+    {
+        var result = Price(Quote([105], 100, 100, 100), item: NoMinimum());
+        Assert.Equal(104u, result.Price);
+        Assert.Equal(80u, result.Floor);
+        Assert.Contains("floor 80 (automatic: reference -20%)", result.Reason);
+        // An ask under the floor is bait: ignored, and the price never follows it down.
+        var baited = Price(Quote([10, 79], 100, 100, 100), item: NoMinimum());
+        Assert.Equal(100u, baited.Price);
+        Assert.Contains("2 below-range ignored", baited.Reason);
+        // A percent undercut that would pass the floor is raised to it, and says which floor.
+        var item = NoMinimum(); item.UndercutOverride = new() { Mode = UndercutMode.Percent, Amount = 50 };
+        var raised = Price(Quote([100], 100, 100, 100), item: item);
+        Assert.Equal(80u, raised.Price);
+        Assert.Contains("raised to 80 (automatic minimum)", raised.Reason);
+    }
+    [Fact] public void AutomaticMinimum_NeedsThreeSalesThatAgree_InOneSource()
+    {
+        // Two sales price a typed floor (one is enough), but not an automatic one.
+        var two = Price(Quote([105], 100, 100), Remote(100, 100), NoMinimum());
+        Assert.Null(two.Price);
+        Assert.StartsWith(LiveSellingPrice.NeedsSales, two.Reason);
+        Assert.Contains("found 2 in game and 2 on Universalis", two.Reason);
+        // Three sales of which one disagrees leave two that agree.
+        Assert.Null(Price(Quote([105], 100, 100, 900), item: NoMinimum()).Price);
+        // Too few in game, three on Universalis: the Universalis reference is used.
+        var remote = Price(Quote([105], 100, 100), Remote(100, 100, 100), NoMinimum());
+        Assert.Equal(104u, remote.Price);
+        Assert.Contains("Universalis history", remote.Reason);
+        // The game's own three win over a different Universalis cluster, as for a typed floor.
+        Assert.Equal(109u, Price(Quote([110], 100, 100, 100), Remote(500, 500, 500), NoMinimum()).Price);
+    }
+    [Fact] public void AutomaticMinimum_Off_SkipsAsBefore()
+    {
+        var result = Price(Quote([105], 100, 100, 100), item: NoMinimum(), settings: new() { AutomaticMinPrice = false });
+        Assert.Null(result.Price);
+        Assert.Contains("No min price", result.Reason);
+    }
+    [Fact] public void TypedMinimum_IsUnchanged_ByTheAutomaticMinimum()
+    {
+        // One sale still prices a typed floor, the NPC price plays no part, and the reason names the typed floor.
+        var typed = LiveSellingPrice.Calculate(Item(), new(), false, Quote([105], 100), null, "Gilgamesh", Now, vendorSellPrice: 500);
+        Assert.Equal(104u, typed.Price);
+        Assert.Contains("floor 80 (history lower bound)", typed.Reason);
+        var item = Item(); item.MinPrice = 90;
+        var above = Price(Quote([85], 100, 100, 100), item: item);
+        Assert.Equal(90u, above.Price);
+        Assert.Equal(90u, above.Floor);
+        Assert.Contains("floor 90 (your minimum price)", above.Reason);
+    }
+    [Fact] public void AutomaticMinimum_NeverLeavesLessThanAnNpcPays()
+    {
+        LivePriceResult With(uint vendor, LiveMarketQuote quote, bool hq = false, SellItem? item = null) =>
+            LiveSellingPrice.Calculate(item ?? NoMinimum(), new(), hq, quote, null, "Gilgamesh", Now, vendor);
+        // An NPC pays 81: a listing must be 86 or more to leave 81 after 5% tax, which is above reference -20%.
+        Assert.Equal(86u, LiveSellingPrice.NpcFloor(81, false));
+        var floored = With(81, Quote([82], 100, 100, 100));
+        Assert.Equal(86u, floored.Price);
+        Assert.Equal(86u, floored.Floor);
+        Assert.Contains("automatic: the NPC price 81 plus tax", floored.Reason);
+        // The NPC floor is below reference -20%: the history bound stays the floor.
+        Assert.Equal(80u, With(50, Quote([82], 100, 100, 100)).Floor);
+        // Recent sales are under what an NPC leaves: not listed, with the reason.
+        var npc = With(100, Quote([105], 100, 100, 100));
+        Assert.Null(npc.Price);
+        Assert.StartsWith(LiveSellingPrice.NpcPaysMore, npc.Reason);
+        // HQ sells to an NPC for 10% more, rounded up.
+        Assert.Equal(90u, LiveSellingPrice.NpcPays(81, true));
+        Assert.Equal(95u, LiveSellingPrice.NpcFloor(81, true));
+        Assert.Equal(0u, LiveSellingPrice.NpcFloor(0, true));
+    }
+    [Fact] public void AutomaticMinimum_ForNqWithoutNqSales_NeedsThreeHqSales()
+    {
+        // D-037 stays: HQ sales may set an NQ reference. It gives a higher floor, never a lower one.
+        var three = Price(Quote([3300]) with { History = [Sale(3400, true), Sale(3500, true), Sale(3600, true)] }, item: NoMinimum());
+        Assert.Equal(3299u, three.Price);
+        Assert.Equal(2800u, three.Floor);
+        Assert.Null(Price(Quote([3300]) with { History = [Sale(3400, true), Sale(3500, true)] }, item: NoMinimum()).Price);
+    }
+    [Fact] public void PlannerListsAnEntryWithNoMinimum_OnlyFromALiveComparison()
+    {
+        var item = NoMinimum(); item.ItemName = "Example";
+        var notes = new List<string>();
+        SellAction? Next(SellingSettings settings, IReadOnlyDictionary<(uint, bool), LiveMarketQuote>? quotes, uint vendor = 0) =>
+            SellingPlan.Next([item], settings, [new(0, 0, 42, false, 1)], [], [],
+                new Dictionary<(uint, bool), MarketSnapshot> { [(42, false)] = Remote(100, 100, 100) }, "Gilgamesh",
+                new HashSet<string>(), Now, new HashSet<(uint, bool)>(), (_, reason) => notes.Add(reason), quotes,
+                vendorSellPrice: _ => vendor);
+        var live = new Dictionary<(uint, bool), LiveMarketQuote> { [(42, false)] = Quote([105], 100, 100, 100) };
+        Assert.Equal(104u, Assert.IsType<SellAction>(Next(new(), live)).Price);
+        Assert.Empty(notes);
+        // The planner passes the NPC price on.
+        Assert.Null(Next(new(), live, vendor: 100));
+        Assert.StartsWith(LiveSellingPrice.NpcPaysMore, Assert.Single(notes));
+        notes.Clear();
+        // Switched off, or with no live comparison to work a floor out from, the old rule holds.
+        Assert.Null(Next(new() { AutomaticMinPrice = false }, live));
+        Assert.Contains("No min price", Assert.Single(notes));
+        notes.Clear();
+        Assert.Null(Next(new(), null));
+        Assert.Contains("No min price", Assert.Single(notes));
+    }
+
     [Fact]
     public void LowestCompetingAskExcludesOwnAndCountsHqForNq()
     {

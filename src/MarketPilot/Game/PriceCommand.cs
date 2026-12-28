@@ -69,12 +69,16 @@ public sealed class PriceCommand(Plugin plugin) : IDisposable
                     entries.FirstOrDefault(i => i.ItemId == itemId && i.Quality == ItemQuality.Any);
         var item = entry?.Clone();
         if (scan && entry != null) plugin.Floors.Enqueue(entry, hq);
-        if (!scan && (item == null || item.SkipReason() is not null))
+        var automatic = plugin.Settings.Selling.AutomaticMinPrice;
+        if (!scan && (item == null || item.SkipReason(automatic) is not null))
         {
-            Report(new(info.Name, "Skipped", item?.SkipReason() ?? "Add this quality to the sell list and set a min price first."));
+            Report(new(info.Name, "Skipped", item?.SkipReason(automatic) ?? (automatic
+                ? "Add this quality to the Sell List first."
+                : "Add this quality to the sell list and set a min price first.")));
             return;
         }
-        // An unlisted scan has no floor: observed prices remain available, but suggestions still skip.
+        // An unlisted scan has no typed floor: observed prices remain available, and a suggestion is given only when
+        // the automatic minimum is on (D-122).
         item ??= SellItem.CreateDefault(info.Id, info.Name, hq, info.StackSize);
         var source = plugin.Settings.Selling;
         var settings = new SellingSettings
@@ -83,6 +87,7 @@ public sealed class PriceCommand(Plugin plugin) : IDisposable
             DefaultUndercut = source.DefaultUndercut.Clone(),
             HistorySampleSize = source.HistorySampleSize,
             DontUndercutOwnListings = source.DontUndercutOwnListings,
+            AutomaticMinPrice = automatic,
         };
         var home = Worlds.HomeName;
         if (home.Length == 0)

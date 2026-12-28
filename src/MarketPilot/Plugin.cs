@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
@@ -34,6 +35,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
+    [PluginService] internal static IGameInteropProvider Interop { get; private set; } = null!;
 
     private const string CommandName = "/taru";
     private static readonly TimeSpan SaveDebounce = TimeSpan.FromSeconds(1);
@@ -42,12 +44,35 @@ public sealed class Plugin : IDalamudPlugin
 
     private DateTime? dirtySince;
 
+    /// <summary>Set when the settings file could not be read, until the player has been told in chat (D-130).</summary>
+    private string? unreadableNotice;
+
+    /// <summary>
+    /// The saved settings, or null for a fresh install. Dalamud 15.0.4 throws for a settings file that is not valid JSON,
+    /// and returns null for an empty one or the word "null" (read from its code, D-130). Either way the file is copied
+    /// beside itself before anything can save over it. If the copy cannot be made, the plugin does not load.
+    /// </summary>
+    private Configuration? LoadConfiguration()
+    {
+        Exception? failure = null;
+        try
+        {
+            if (PluginInterface.GetPluginConfig() is Configuration saved) return saved;
+        }
+        catch (Exception ex) { failure = ex.InnerException ?? ex; }
+        if (UnreadableConfig.SetAside(PluginInterface.ConfigFile.FullName, DateTimeOffset.Now) is not { } copy) return null;
+        Log.Error(failure, $"The settings file could not be read. It was copied to {copy} and AutoTataru started with new settings.");
+        unreadableNotice = "Your settings could not be read, so AutoTataru started with new ones and empty lists. The old file " +
+            $"was kept as {System.IO.Path.GetFileName(copy)} in Dalamud's pluginConfigs folder.";
+        return null;
+    }
+
     public Plugin()
     {
-        var saved = PluginInterface.GetPluginConfig() as Configuration;
+        var saved = LoadConfiguration();
         Configuration = saved ?? new Configuration();
         // A fresh install is greeted by the welcome guide once (D-102); existing players find it in the About tab.
-        if (saved == null)
+        if (saved == null && unreadableNotice == null)
         {
             Configuration.Onboarding.FreshInstall = true;
             Configuration.Onboarding.AutoOpenPending = true;
@@ -61,6 +86,12 @@ public sealed class Plugin : IDalamudPlugin
             // Version 1 had no Buy List groups; its entries load with no group, which buys exactly as before.
             // Version 2 had no automatic limits; entries load as Manual, and imports still without limits become Auto.
             if (Configuration.Version < 3) Configuration.Settings.Buying.MigrateToLimitModes();
+            // Version 3 had no automatic minimum price (D-122). It is on for every install, so entries left with no
+            // minimum now sell: count them, to tell the player once in chat.
+            if (Configuration.Version < 4)
+                Configuration.AutomaticMinimumNotice = Configuration.Settings.GlobalSellList
+                    .Concat(Configuration.Settings.Characters.Values.SelectMany(c => c.SellList))
+                    .Count(i => i.Enabled && i.MinPrice == null);
             Configuration.Version = Configuration.CurrentVersion;
             Configuration.Save();
         }
@@ -70,6 +101,10 @@ public sealed class Plugin : IDalamudPlugin
         Pacing.Allowed += action => Decisions.Record("Pacing", "Allowed", action);
         Items = new ItemCatalog(DataManager);
         Vendors = new VendorCatalog(this);
+        CurrencyShops = new CurrencyShopCatalog(this);
+#if DEBUG
+        ShopProbe = new ShopProbe(this);
+#endif
         Input = new InputWatcher(Framework, GameGui, KeyState, () => Settings.Selling);
         PricingCommand = new PriceCommand(this);
         Floors = new FloorPrefill(this, PricingCommand);
@@ -77,9 +112,11 @@ public sealed class Plugin : IDalamudPlugin
         Selling = new SellRun(this, PricingCommand);
         RetainerRuns = new MultiRetainerRun(this);
         Buying = new BuyRun(this);
+        CurrencyRuns = new CurrencyRun(this);
         Shopping = new ShoppingScanner(this);
         ImportLimits = new ImportLimitFiller(this);
         AutoLimitBook = new AutoLimitBook();
+        AutoFloors = new AutoFloorBook();
         AutoRetainer = new AutoRetainerIntegration(this);
         AutoRetainerRetainers = new AutoRetainerRetainerHandoff(this);
 
@@ -105,7 +142,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open AutoTataru. Subcommands: config | welcome | add | price <itemId> [hq] | sell | sellall | buy | stop | resume | help"
+            HelpMessage = "Open AutoTataru. Subcommands: config | welcome | add | price <itemId> [hq] | sell | sellall | shop | buy | stop | resume | help"
         });
 
         PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
@@ -113,6 +150,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUi;
         PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
         Framework.Update += OnFrameworkUpdate;
+        ClientState.Logout += OnLogout;
 
         Decisions.Record("Startup", "Loaded", $"{PluginInterface.Manifest.Name} {PluginInterface.Manifest.AssemblyVersion} started.");
     }
@@ -124,17 +162,23 @@ public sealed class Plugin : IDalamudPlugin
     public ActionPacer Pacing { get; }
     public ItemCatalog Items { get; }
     public VendorCatalog Vendors { get; }
+    public CurrencyShopCatalog CurrencyShops { get; }
+#if DEBUG
+    public ShopProbe ShopProbe { get; }
+#endif
     public InputWatcher Input { get; }
     public ReadOnlyGame Observations { get; }
     public FloorPrefill Floors { get; }
     public SellRun Selling { get; }
     public MultiRetainerRun RetainerRuns { get; }
     public BuyRun Buying { get; }
+    public CurrencyRun CurrencyRuns { get; }
     public AutoRetainerIntegration AutoRetainer { get; }
     public AutoRetainerRetainerHandoff AutoRetainerRetainers { get; }
     public ShoppingScanner Shopping { get; }
     public ImportLimitFiller ImportLimits { get; }
     public AutoLimitBook AutoLimitBook { get; }
+    public AutoFloorBook AutoFloors { get; }
     public TeamcraftImportWindow TeamcraftImport { get; }
     private WelcomeWindow Welcome { get; }
     public GettingStarted GettingStarted { get; }
@@ -151,14 +195,21 @@ public sealed class Plugin : IDalamudPlugin
     public ListingDiscovery Discovery { get; }
 
     /// <summary>A run, loop wait or AutoRetainer handoff is active; Sell List changes would trip its settings guard.</summary>
-    public bool RunActive => Selling.Running || RetainerRuns.Running || Buying.Running || AutoRetainer.Pending || AutoRetainerRetainers.Pending;
+    public bool RunActive => Selling.Running || RetainerRuns.Running || Buying.Running || CurrencyRuns.Running || AutoRetainer.Pending || AutoRetainerRetainers.Pending;
 
     /// <summary>Current character (content ID, name), or null when not logged in.</summary>
     public (ulong ContentId, string Name)? CurrentCharacter =>
         PlayerState.IsLoaded && PlayerState.ContentId != 0 ? (PlayerState.ContentId, PlayerState.CharacterName) : null;
 
     /// <summary>Request a save; writes are debounced so typing in fields doesn't hammer the disk.</summary>
-    public void MarkDirty() => dirtySince = DateTime.UtcNow;
+    public void MarkDirty()
+    {
+        dirtySince = DateTime.UtcNow;
+        SettingsRevision++;
+    }
+
+    /// <summary>Moves with every change to the configuration, so a run compares its settings only when it must (D-130).</summary>
+    public long SettingsRevision { get; private set; }
 
     /// <summary>The list items are added to: the character list if chosen and logged in, else the global list.</summary>
     public List<SellItem> ListFor(bool characterList)
@@ -195,9 +246,13 @@ public sealed class Plugin : IDalamudPlugin
 
         if (added)
         {
-            Decisions.Record("AddItem", $"Added to {scope}",
-                $"{source}. Defaults: {quality}, stack {entry.StackSize}, no min price (won't list until set).", info.Name);
-            ChatGui.Print($"Added {info.Name} ({quality}) to the {scope}. Checking sale history to prefill its minimum price.", "AutoTataru", null);
+            // With the automatic minimum on (D-122) nothing is prefilled: each run works the floor out.
+            var automatic = Settings.Selling.AutomaticMinPrice;
+            Decisions.Record("AddItem", $"Added to {scope}", $"{source}. Defaults: {quality}, stack {entry.StackSize}, " +
+                (automatic ? "automatic minimum price." : "no min price (won't list until set)."), info.Name);
+            ChatGui.Print($"Added {info.Name} ({quality}) to the {scope}. " + (automatic
+                ? "Its minimum price is automatic; type one on the Sell List to fix it yourself."
+                : "Checking sale history to prefill its minimum price."), "AutoTataru", null);
             MarkDirty();
         }
         else
@@ -227,8 +282,9 @@ public sealed class Plugin : IDalamudPlugin
         MarkDirty();
         var quality = entry.Quality == ItemQuality.HqOnly ? "HQ" : "NQ";
         var scope = useCharacter ? "character list" : "global list";
+        var review = Settings.Selling.AutomaticMinPrice ? "enable it" : "review its minimum price and enable it";
         Decisions.Record("AddItem", $"Added disabled to {scope}",
-            $"Found listed on {retainer} but not on the Sell List. Review its minimum and enable it to let AutoTataru manage it.",
+            $"Found listed on {retainer} but not on the Sell List. To let AutoTataru manage it, {review}.",
             info.Name, retainer);
         ChatGui.Print(new Dalamud.Game.Text.XivChatEntry
         {
@@ -236,7 +292,7 @@ public sealed class Plugin : IDalamudPlugin
             Message = new Dalamud.Game.Text.SeStringHandling.SeStringBuilder()
                 .AddText("[AutoTataru] Found ").AddItemLink(info.Id, hq)
                 .AddText($" ({quality}) listed on {retainer} but not on your Sell List. Added it to the {scope}, disabled: " +
-                    "review its minimum price and enable it to let AutoTataru manage it.").Build(),
+                    $"{review} to let AutoTataru manage it.").Build(),
         });
         Floors.Enqueue(entry, hq);
     }
@@ -245,6 +301,9 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (Halt.Halt(reason))
             Decisions.Record("Halt", "Stopped", reason);
+#if DEBUG
+        ShopProbe.Stop("Emergency stop");
+#endif
     }
 
     public void Resume()
@@ -255,36 +314,52 @@ public sealed class Plugin : IDalamudPlugin
         ChatGui.Print("Halt cleared.", "AutoTataru", null);
     }
 
-    public void Dispose()
+    public void Dispose() => Shutdown.Run((name, ex) => Log.Error(ex, $"Unloading: {name} failed; the rest continued."),
+#if DEBUG
+        ("shop recorder", ShopProbe.Dispose),
+#endif
+        // First, so that no frame can start a new step while the runs are being ended.
+        ("frame updates", () => Framework.Update -= OnFrameworkUpdate),
+        ("logout event", () => ClientState.Logout -= OnLogout),
+        ("item menu", InventoryMenu.Dispose),
+        ("AutoRetainer handoff", AutoRetainer.Dispose),
+        ("AutoRetainer retainer handoff", AutoRetainerRetainers.Dispose),
+        ("buy run", Buying.Stop),
+        ("currency run", CurrencyRuns.Stop),
+        ("retainer run", RetainerRuns.Stop),
+        ("sell run", Selling.Dispose),
+        ("buying", Buying.Dispose),
+        ("price scan", Shopping.Dispose),
+        ("limit filler", ImportLimits.Dispose),
+        ("checklist", GettingStarted.Dispose),
+        ("minimum price filler", Floors.Dispose),
+        ("observations", Observations.Dispose),
+        ("price command", PricingCommand.Dispose),
+        ("windows", () => PluginInterface.UiBuilder.Draw -= WindowSystem.Draw),
+        ("retainer toolbar", () => PluginInterface.UiBuilder.Draw -= Toolbar.Draw),
+        ("settings button", () => PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi),
+        ("main button", () => PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi),
+        ("command", () => CommandManager.RemoveHandler(CommandName)),
+        ("input", Input.Dispose),
+        ("window list", WindowSystem.RemoveAllWindows),
+        ("settings", () => { if (dirtySince != null) Configuration.Save(); }));
+
+    // The event only sets this; the runs are stopped on the next frame, where everything else about them happens.
+    private volatile bool loggedOut;
+    private void OnLogout(int type, int code) => loggedOut = true;
+
+    /// <summary>Ends whatever was running when the character logged out, so logging back in cannot resume it (D-130).</summary>
+    private void HandleLogout()
     {
-        InventoryMenu.Dispose();
-        AutoRetainer.Dispose();
-        AutoRetainerRetainers.Dispose();
-        Buying.Stop();
-        RetainerRuns.Stop();
-        Selling.Dispose();
-        Buying.Dispose();
-        Shopping.Dispose();
-        ImportLimits.Dispose();
-        GettingStarted.Dispose();
-        Floors.Dispose();
-        Observations.Dispose();
-        PricingCommand.Dispose();
-        Framework.Update -= OnFrameworkUpdate;
-        PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
-        PluginInterface.UiBuilder.Draw -= Toolbar.Draw;
-        PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
-        PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
-        CommandManager.RemoveHandler(CommandName);
-
-        Input.Dispose();
-        WindowSystem.RemoveAllWindows();
-
-        if (dirtySince != null) Configuration.Save();
+        if (!loggedOut) return;
+        loggedOut = false;
+        if (LogoutRule.Halts(RunActive, Buying.ChangingWorld)) EmergencyStop("The character logged out during a run");
+        else if (Buying.ChangingWorld) Decisions.Record("Travel", "Note", "The game reported a logout during this run's own world visit; the run continues.");
     }
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        HandleLogout();
         PricingCommand.Update();
         Floors.Update();
         Observations.Update();
@@ -294,15 +369,43 @@ public sealed class Plugin : IDalamudPlugin
         Selling.Update();
         RetainerRuns.Update();
         Buying.Update();
+        CurrencyRuns.Update();
         Vendors.Observe();
+#if DEBUG
+        ShopProbe.Update();
+#endif
         ImportLimits.Update();
         GettingStarted.Update();
         Discovery.Update();
+        TellAutomaticMinimum();
         if (dirtySince is { } since && DateTime.UtcNow - since >= SaveDebounce)
         {
             dirtySince = null;
             Configuration.Save();
         }
+    }
+
+    /// <summary>
+    /// Once, after the update that brought the automatic minimum price (D-122): say how many entries it now prices,
+    /// and where to turn it off. Waits for a character, so the line lands in a chat log the player sees.
+    /// </summary>
+    private void TellAutomaticMinimum()
+    {
+        if (unreadableNotice != null && CurrentCharacter != null)
+        {
+            ChatGui.PrintError(unreadableNotice, "AutoTataru", null);
+            Decisions.Record("Settings", "Unreadable", unreadableNotice);
+            unreadableNotice = null;
+        }
+        var count = Configuration.AutomaticMinimumNotice;
+        if (count <= 0 || CurrentCharacter == null) return;
+        Configuration.AutomaticMinimumNotice = 0;
+        MarkDirty();
+        var text = $"{count:N0} Sell List entr{(count == 1 ? "y" : "ies")} with no minimum price now " +
+            $"use{(count == 1 ? "s" : "")} an automatic minimum, worked out from recent sales in each run. " +
+            "Settings > Pricing > Automatic minimum price turns this off.";
+        Decisions.Record("Settings", "Automatic minimum price", text);
+        ChatGui.Print(text, "AutoTataru", null);
     }
 
     private void OnCommand(string command, string args)
@@ -313,10 +416,38 @@ public sealed class Plugin : IDalamudPlugin
             PricingCommand.Start(parts);
             return;
         }
+#if DEBUG
+        // Only in development builds, for the M20a checklist (D-125): what an item costs in currency shops, and the raw counters behind
+        // the held amounts. Reads only.
+        if (parts.Length > 0 && parts[0].Equals("shopcost", StringComparison.OrdinalIgnoreCase))
+        {
+            var wanted = args.Trim()[parts[0].Length..].Trim();
+            var found = uint.TryParse(wanted, out var typedId) ? Items.Get(typedId) : Items.FindExact(wanted);
+            if (found == null) { ChatGui.PrintError("Usage: /taru shopcost <item id or exact item name>", "AutoTataru", null); return; }
+            foreach (var line in CurrencyShops.Describe(found.Id))
+            {
+                Decisions.Record("Currency shop", "Check", line, found.Name);
+                ChatGui.Print(line, "AutoTataru", null);
+            }
+            return;
+        }
+        // Only in development builds, for M20b (D-126): a record-only recorder for an NPC's currency shop. It sends
+        // nothing. The same command stops it.
+        if (parts.Length > 0 && parts[0].Equals("probeshop", StringComparison.OrdinalIgnoreCase))
+        {
+            ShopProbe.Start(args.Trim()[parts[0].Length..]);
+            return;
+        }
+#endif
         switch (args.Trim().ToLowerInvariant())
         {
             case "buy":
                 Buying.Start();
+                break;
+            case "shop":
+                // Scan and show the route for approval (M18e, D-123). Read-only: nothing moves until the approval.
+                Shopping.Start();
+                MainWindow.ShowBuyList();
                 break;
             case "sell":
                 if (!RetainerRuns.Running) Selling.Start();
@@ -346,7 +477,7 @@ public sealed class Plugin : IDalamudPlugin
                 Resume();
                 break;
             default:
-                ChatGui.Print($"{CommandName} — main window | config | welcome (the guide) | add (last hovered item) | price <itemId> [hq] | sell | sellall | buy | stop (emergency halt) | resume", "AutoTataru", null);
+                ChatGui.Print($"{CommandName} — main window | config | welcome (the guide) | add (last hovered item) | price <itemId> [hq] | sell | sellall | shop (scan prices, then you approve) | buy (here, on the saved budget) | stop (emergency halt) | resume", "AutoTataru", null);
                 break;
         }
     }

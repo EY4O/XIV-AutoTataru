@@ -1,6 +1,6 @@
 <h1 align="center">AutoTataru</h1>
 
-<p align="center"><img src="https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png" alt="AutoTataru icon" width="128" height="128"></p>
+<p align="center"><img src="https://xiv.eternalpose.io/assets/autotataru-icon.png" alt="AutoTataru icon" width="128" height="128"></p>
 
 <p align="center"><strong>Market board automation — buy and sell. One-gil undercuts, handled with extreme prejudice</strong></p>
 
@@ -16,7 +16,7 @@ follows the price limits you set.
 - **Stop reading the board by hand.** Each item is priced from recent sales, not just the cheapest listing.
 - **Stop checking eight worlds for Yak Milk.** It scans your data centre, plans the route and does the
   shopping.
-- **Stop overpaying.** Every purchase has a price ceiling, a budget and a spend cap.
+- **Stop overpaying.** Every run has a gil budget, and new entries get a price ceiling and a budget of their own.
 
 ## Selling: your retainers, repriced in one pass
 
@@ -27,9 +27,10 @@ List says to sell, and reprices anything that has been undercut.
   listings and recent sales. Universalis history backs it up when the game shows too few sales.
 - **Hard to fool.** It works from the median of recent sales. Asks far below that are treated as bait and
   ignored, and a price never goes further above the median than you allow.
-- **You set the lowest price.** Every item has a minimum it will never sell below. It is prefilled from recent
-  market sales when you add the item, for you to review. The undercut is yours too: a flat amount (one gil by
-  default) or a percentage, globally or per item.
+- **Never below the floor.** Every item has a minimum it will never sell below. Leave it empty and each run
+  works it out: 20% under what the item has been selling for, and never less than an NPC would pay you. Type
+  your own for anything with a fixed lowest price. The undercut is yours too: a flat amount (one gil by default)
+  or a percentage, globally or per item.
 - **Your own listings are safe.** It won't undercut your other retainers, and it only reprices when the change
   is big enough and the listing has had time to sell.
 - **Per-item control:** HQ, NQ or either; stack size; how many listings at once across all retainers; units
@@ -47,17 +48,21 @@ fair price, on whichever world sells it cheapest.
 
 - **Imports from Teamcraft.** Paste a Teamcraft list, and AutoTataru picks out the raw materials. Each import
   becomes its own named group, which you can switch on or off, or re-import to update.
-- **Counts what you already own:** bags, crystals and saddlebag, plus retainers as of your last visit.
+- **Counts what you already own:** bags, Armoury Chest, crystals and saddlebag, plus retainers as of your last visit.
 - **Limits set for you.** Each entry's price ceiling comes from the median of recent sales on your data centre,
   plus a margin you choose. Its budget covers the units still wanted. Type your own values to override them.
 - **Buy once, or keep in stock.** Buy a set amount, or pick a stock level and each run tops you back up.
-- **Scan prices, then approve the route.** It asks Universalis where each entry is cheapest and shows the
-  route, skipping worlds that don't save enough to be worth the trip. Nothing moves until you approve it.
-  It also says what finishing the whole list would cost, and one click sets your run budget to that.
+- **Shop, then approve.** It asks Universalis where each entry is cheapest and shows the route, skipping
+  worlds that don't save enough to be worth the trip. It says what finishing the whole list would cost and
+  proposes a run budget with some headroom. Change the figure if you like; nothing moves until you approve
+  it. The figure is for that one run: one stack that completes an order may go past it, once (you can turn that
+  off), and teleport fees are not part of it.
 - **Travels for you.** It leaves from a market city (teleporting there with the game's own teleport if
   needed), visits each world with Lifestream, walks to the board with vnavmesh, and can return you home.
 - **Checks NPC vendors.** The Buy List shows which NPCs sell an item and where. If a reachable NPC charges
   less, the run won't pay more on the board unless you allow it.
+- **Shops for tomestones, scrips and other currencies too.** Pick the exchange, approve what the list costs in
+  each currency, and it teleports to the NPC, walks up and buys. This part is new and still being tested.
 - **Buys through the game's own board.** It searches, checks that the listing is still exactly what it
   planned, and confirms only a purchase that states the expected item, quantity and price.
 
@@ -67,9 +72,12 @@ fair price, on whichever world sells it cheapest.
 - **One-click STOP.** A run halts at once, from any AutoTataru window, with a hotkey, or with `/taru stop`.
 - **Stops by itself when something looks wrong.** If a game window shows something unexpected, it halts
   rather than guessing.
-- **Spend caps everywhere:** a maximum per run and per item, plus a price ceiling.
+- **Spend caps:** a maximum per run, plus a price ceiling and a budget per item. The run budget always applies; if
+  you choose your own limits for an item, a limit left empty means none for that item.
 - **Never "no limit" by accident.** New and imported entries get automatic limits. An item with too few
   recent sales gets none, so it isn't bought until you set a limit yourself (or an NPC's price caps it).
+- **Tells you where a run stopped.** After a halt it lists what was already bought, and warns you about any purchase
+  it could not verify.
 - **Logs every decision.** The Decision Log records what was done and why: the median it used, the undercut
   it applied, and the limit that stopped a purchase.
 - **Paced like a person.** Every action waits a minimum interval, which you can set.
@@ -91,14 +99,15 @@ fair price, on whichever world sells it cheapest.
 2. Under **Experimental → Custom Plugin Repositories**, add this URL and save:
 
    ```text
-   https://ey4o.github.io/XIV-Plugins/repo.json
+   https://xiv.eternalpose.io/repo.json
    ```
 
 3. Open `/xlplugins`, then find and install **AutoTataru**. The welcome guide opens the first time you log in.
 
 **Required for buying on other worlds:** [Lifestream](https://github.com/NightmareXIV/Lifestream) and
 [vnavmesh](https://github.com/awgil/ffxiv_navmesh). Selling, and buying on the world you're on, need neither.
-[AutoRetainer](https://github.com/PunishXIV/AutoRetainer) is optional.
+[AutoRetainer](https://github.com/PunishXIV/AutoRetainer) is optional. If one is missing, **Settings > Plugins > Get it**
+opens the right Dalamud windows for installing it.
 
 ## Commands
 
@@ -109,7 +118,8 @@ fair price, on whichever world sells it cheapest.
 | `/taru welcome` | Open the welcome guide |
 | `/taru sell` | Sell on the retainer whose market is open |
 | `/taru sellall` | Sell All across your retainers |
-| `/taru buy` | Buy the Buy List now from the live board: here, or on every ticked world when world visits are on |
+| `/taru shop` | Scan prices and show the route and its budget for your approval |
+| `/taru buy` | Buy the Buy List now on this world, with your saved run budget. It walks to the market board if it is not open |
 | `/taru add` | Add the item you last hovered to the Sell List |
 | `/taru price <itemId> [hq]` | Price suggestion for a Sell List entry |
 | `/taru stop` | Halt everything immediately |

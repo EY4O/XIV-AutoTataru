@@ -6,7 +6,13 @@ using Lumina.Excel.Sheets;
 
 namespace MarketPilot.Game;
 
-public sealed record ItemInfo(uint Id, string Name, uint StackSize, bool CanBeHq, bool IsMarketable, uint Icon);
+/// <param name="VendorSellPrice">
+/// What an NPC pays for one NQ unit (Lumina Item.PriceLow; the member is verified in the installed libraries, its meaning in a
+/// vendor's sell window by the M18c checklist). The automatic minimum price never goes below it (D-122).
+/// </param>
+/// <param name="IsGear">Can be worn, so the game may put it in the Armoury Chest (Lumina Item.EquipSlotCategory, D-130).</param>
+public sealed record ItemInfo(uint Id, string Name, uint StackSize, bool CanBeHq, bool IsMarketable, uint Icon,
+    uint VendorSellPrice, bool IsGear = false);
 
 /// <summary>Read-only lookups against the game's Item sheet (Lumina via IDataManager).</summary>
 public sealed class ItemCatalog(IDataManager data)
@@ -42,6 +48,24 @@ public sealed class ItemCatalog(IDataManager data)
             .ToList();
     }
 
+    private List<ItemInfo>? named;
+
+    /// <summary>
+    /// Like <see cref="Search"/>, but an item that cannot go on the market board is also returned when
+    /// <paramref name="alsoWanted"/> says so: the Buy List uses it for items a currency shop gives (M20a, D-125).
+    /// </summary>
+    public IReadOnlyList<ItemInfo> Search(string query, Func<uint, bool> alsoWanted, int max = 25)
+    {
+        query = query.Trim();
+        if (query.Length == 0) return [];
+        if (uint.TryParse(query, out var id)) return Get(id) is { } byId ? [byId] : [];
+        if (query.Length < 2) return [];
+        named ??= data.GetExcelSheet<Item>().Select(ToInfo).Where(i => i.Name.Length > 0)
+            .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        return named.Where(i => i.Name.Contains(query, StringComparison.OrdinalIgnoreCase) && (i.IsMarketable || alsoWanted(i.Id)))
+            .Take(max).ToList();
+    }
+
     private Dictionary<string, ItemInfo>? byName;
 
     /// <summary>
@@ -73,5 +97,7 @@ public sealed class ItemCatalog(IDataManager data)
         item.StackSize,
         item.CanBeHq,
         !item.IsUntradable && item.ItemSearchCategory.RowId != 0,
-        item.Icon);
+        item.Icon,
+        item.PriceLow,
+        item.EquipSlotCategory.RowId != 0);
 }

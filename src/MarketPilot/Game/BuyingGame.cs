@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Game.Network.Structures;
+using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using FFXIVClientStructs.FFXIV.Client.Game;
@@ -33,9 +34,52 @@ public sealed unsafe class BuyingGame : IDisposable
     {
         this.plugin = plugin;
         Plugin.MarketBoard.OfferingsReceived += OnOfferings;
+        // Read-only: notes the game's own answer to a purchase and passes it on untouched (D-131). Dalamud hooks the
+        // functions beside this one the same way. Without it a refused purchase halts the run, as it always has.
+        try
+        {
+            purchaseAnswer = Plugin.Interop.HookFromAddress<InfoProxyItemSearch.Delegates.ProcessPurchaseResponse>(
+                (nint)InfoProxyItemSearch.MemberFunctionPointers.ProcessPurchaseResponse, OnPurchaseAnswer);
+            purchaseAnswer.Enable();
+        }
+        catch (Exception ex)
+        {
+            purchaseAnswer?.Dispose(); purchaseAnswer = null;
+            Plugin.Log.Warning($"[Buy] The game's purchase answers cannot be read, so a refused purchase will halt a run: {ex.Message}");
+        }
     }
 
-    public void Dispose() => Plugin.MarketBoard.OfferingsReceived -= OnOfferings;
+    public void Dispose()
+    {
+        Plugin.MarketBoard.OfferingsReceived -= OnOfferings;
+        purchaseAnswer?.Dispose();
+    }
+
+    private readonly Hook<InfoProxyItemSearch.Delegates.ProcessPurchaseResponse>? purchaseAnswer;
+    private readonly ConcurrentQueue<(uint Item, uint Error, DateTimeOffset At)> answers = new();
+    private (uint Item, uint Error, DateTimeOffset At)? lastAnswer;
+
+    /// <summary>Copies two numbers and nothing else; the game's own handling always runs.</summary>
+    private void OnPurchaseAnswer(InfoProxyItemSearch* proxy, uint itemId, uint errorMessageId)
+    {
+        if (answers.Count < 64) answers.Enqueue((itemId, errorMessageId, DateTimeOffset.UtcNow));
+        purchaseAnswer!.Original(proxy, itemId, errorMessageId);
+    }
+
+    /// <summary>
+    /// The game's error answer to a purchase of this item since then, or null. The answer names the item, with the
+    /// game's usual 1,000,000 added for HQ; any other item, or no error number, proves nothing. Every answer is logged,
+    /// so an in-game check can show what the game really sends.
+    /// </summary>
+    public (uint Error, DateTimeOffset At)? RefusalSince(uint item, DateTimeOffset since)
+    {
+        while (answers.TryDequeue(out var answer))
+        {
+            lastAnswer = answer;
+            Plugin.Log.Information($"[Buy] Purchase answer: item {answer.Item}, message {answer.Error}.");
+        }
+        return lastAnswer is { Error: not 0 } last && last.At >= since && last.Item % 1_000_000 == item ? (last.Error, last.At) : null;
+    }
 
     /// <summary>
     /// Dalamud's parsed mannequin flag per listing (D-097). The native <c>MarketBoardListing.IsMannequin</c> is wrong for
@@ -114,8 +158,30 @@ public sealed unsafe class BuyingGame : IDisposable
             if (item != null && item->GetBaseItemId() == id && ((item->GetFlags() & InventoryItem.ItemFlags.HighQuality) != 0) == hq)
                 total = checked(total + item->GetQuantity());
         }
+        // Gear may go to the Armoury Chest instead of the bags, by the game's own setting: without this a bought piece
+        // was never seen to arrive and the run halted (D-130). Equipped gear is not stock and is left out.
+        if (plugin.Items.Get(id) is { IsGear: true })
+            foreach (var type in Armoury)
+            {
+                var chest = manager->GetInventoryContainer(type);
+                if (chest == null || !chest->IsLoaded) throw new InvalidOperationException("Armoury Chest not loaded.");
+                for (var slot = 0; slot < chest->Size; slot++)
+                {
+                    var item = chest->GetInventorySlot(slot);
+                    if (item != null && item->GetBaseItemId() == id && ((item->GetFlags() & InventoryItem.ItemFlags.HighQuality) != 0) == hq)
+                        total = checked(total + item->GetQuantity());
+                }
+            }
         return total;
     }
+
+    /// <summary>The Armoury Chest's tabs. Waist gear is left out: the game no longer has it, so its tab may not load.</summary>
+    internal static readonly InventoryType[] Armoury =
+    [
+        InventoryType.ArmoryMainHand, InventoryType.ArmoryOffHand, InventoryType.ArmoryHead, InventoryType.ArmoryBody,
+        InventoryType.ArmoryHands, InventoryType.ArmoryLegs, InventoryType.ArmoryFeets, InventoryType.ArmoryEar,
+        InventoryType.ArmoryNeck, InventoryType.ArmoryWrist, InventoryType.ArmoryRings, InventoryType.ArmorySoulCrystal,
+    ];
     // Visible search (D-059). Every step below was observed in the 17:02 probe or is a named ClientStructs member:
     // AddonItemSearch.SearchTextInput/RunSearch/ResultsList, AgentItemSearch.ListingPageItemIds, and
     // AtkComponentList.DispatchItemEvent with the ListItemClick the game itself sends. Nothing is invented.
@@ -320,6 +386,9 @@ public sealed unsafe class BuyingGame : IDisposable
         row.IsHqItem, row.Quantity, row.UnitPrice, row.TotalTax, OnMannequin(row) || row.IsSellingAsSet);
 
     private int purchaseStage;
+
+    /// <summary>A listing's row has been clicked and its question is not answered yet.</summary>
+    public bool RowClicked => purchaseStage == 1;
     private DateTimeOffset purchaseAt;
 
     /// <summary>
@@ -357,11 +426,13 @@ public sealed unsafe class BuyingGame : IDisposable
                 : throw new InvalidOperationException("The purchase confirmation never appeared; inspect the board before restarting.");
 
         // The dialog states what is being bought. Confirm nothing that does not match this purchase.
-        var question = Sanitize(dialog->AtkValues[0].String.ToString());
+        var shown = dialog->AtkValues[0].String.ToString();
+        var question = Sanitize(shown);
         var affirmative = dialog->AtkValues[1].String.ToString();
         // Quantity, item and the tax-inclusive total the purchase was planned and budgeted against, read as whole numbers
         // whatever the Windows region settings (M16).
-        if (PurchaseConfirmation.Problem(question, expected.Quantity, expected.Total, itemName) is { } problem)
+        if ((PurchaseConfirmation.Problem(question, expected.Quantity, expected.Total, itemName) ??
+             PurchaseConfirmation.QualityProblem(shown, expected.Hq)) is { } problem)
             throw new InvalidOperationException($"{problem}: \"{question}\". Nothing was confirmed.");
         if (string.IsNullOrWhiteSpace(affirmative)) throw new InvalidOperationException("The confirmation has no labelled button.");
 
@@ -378,7 +449,7 @@ public sealed unsafe class BuyingGame : IDisposable
     /// The dialog's own affirmative button, found by its label rather than a guessed node id or event param. A visible,
     /// enabled button wins; SelectYesno carries hidden buttons from its other layouts.
     /// </summary>
-    private static AtkComponentButton* Affirmative(AtkUnitBase* dialog, string label)
+    internal static AtkComponentButton* Affirmative(AtkUnitBase* dialog, string label)
     {
         AtkComponentButton* fallback = null;
         foreach (var (buttonAddress, nodeAddress) in ButtonList(dialog))
@@ -440,7 +511,7 @@ public sealed unsafe class BuyingGame : IDisposable
     }
 
     /// <summary>Diagnostic for a confirmation whose button we could not identify.</summary>
-    private static string Buttons(AtkUnitBase* dialog)
+    internal static string Buttons(AtkUnitBase* dialog)
     {
         var parts = new List<string>();
         foreach (var (buttonAddress, nodeAddress) in ButtonList(dialog))
@@ -453,7 +524,7 @@ public sealed unsafe class BuyingGame : IDisposable
     }
 
     /// <summary>Drops the payload bytes that wrap item links in dialog text, leaving what the player reads.</summary>
-    private static string Sanitize(string text) =>
+    internal static string Sanitize(string text) =>
         new(text.Where(c => !char.IsControl(c) && c < 0xE000).ToArray());
     public bool Close()
     {

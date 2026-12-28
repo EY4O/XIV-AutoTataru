@@ -103,16 +103,17 @@ public sealed record StockBreakdown(IReadOnlyList<StockSource> Sources)
 public sealed record StockOptions(bool CountSaddlebag, bool CountRetainers, int RetainerMaxAgeHours);
 
 /// <summary>
-/// How many of an item the character holds across bags, crystals, saddlebag and retainers (D-089). Bags and crystals
-/// are live. The saddlebag and retainers are the last readings, so retainer stock older than the configured age is
+/// How many of an item the character holds across bags, Armoury Chest, crystals, saddlebag and retainers (D-089, D-130).
+/// The first three are live; equipped gear is in use and never counts. The saddlebag and retainers are the last readings, so retainer stock older than the configured age is
 /// shown but not counted: ventures and withdrawals made while the plugin was not watching would make it wrong.
 /// </summary>
 public static class StockCount
 {
     public static StockBreakdown Of(uint itemId, bool hq, long bags, long crystals, IEnumerable<StockSnapshot> stored,
-        StockOptions options, DateTimeOffset now)
+        StockOptions options, DateTimeOffset now, long armoury = 0)
     {
         var sources = new List<StockSource> { new("Bags", bags, null, null) };
+        if (armoury > 0) sources.Add(new("Armoury Chest", armoury, null, null));
         if (crystals > 0) sources.Add(new("Crystals", crystals, null, null));
         sources.AddRange(Stored(itemId, hq, stored, options, now));
         return new(sources);

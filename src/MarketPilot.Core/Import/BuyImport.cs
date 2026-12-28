@@ -50,7 +50,7 @@ public static class BuyImport
     public static IReadOnlyList<ImportChange> Plan(BuyingSettings settings, Guid? groupId, IEnumerable<ImportRow> picked)
     {
         var current = groupId is { } id
-            ? settings.Items.Where(i => i.GroupId == id && !i.Hq).GroupBy(i => i.ItemId).ToDictionary(g => g.Key, g => g.First())
+            ? settings.Items.Where(i => i.GroupId == id && !i.Hq && i.Source == BuySource.Market).GroupBy(i => i.ItemId).ToDictionary(g => g.Key, g => g.First())
             : [];
         var changes = new List<ImportChange>();
         var seen = new HashSet<uint>();
@@ -114,7 +114,7 @@ public static class BuyImport
     /// keep the D-062 choice.
     /// </summary>
     public static bool NeedsLimits(BuyingSettings settings, BuyItem item) =>
-        item.Unlimited && settings.GroupOf(item) is { Source: Source };
+        item.Source == BuySource.Market && item.Unlimited && settings.GroupOf(item) is { Source: Source };
 }
 
 public sealed record LimitSuggestion(uint Ceiling, uint Budget, string Reason);

@@ -3,8 +3,7 @@ using System.Collections.Concurrent;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Colors;
-using Dalamud.Interface.Utility;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using MarketPilot.Core.Logging;
 using MarketPilot.Core.Onboarding;
@@ -80,9 +79,9 @@ public sealed class GettingStarted
         (ChecklistItem.BuyListItem, "Add something to your Buy List",
             "Search for an item on the Buy List tab, or import a Teamcraft list.", "Buy List"),
         (ChecklistItem.PriceScan, "Scan prices across your data centre",
-            "Buy List > Scan prices. I'll show where each item is cheapest. Nothing is bought.", "Buy List"),
+            "Buy List > Shop. I'll show where each item is cheapest and what it costs. Nothing is bought.", "Buy List"),
         (ChecklistItem.BuyRun, "Complete a buy run",
-            "At a market board, press Buy here, or approve the route a scan suggests.", "Buy List"),
+            "Press Shop, then approve the route and its budget. Or press Buy here near a market board.", "Buy List"),
         (ChecklistItem.DecisionLog, "Peek into my Decision Log",
             "Every choice I make, with my reasons. Open the Decision Log tab.", "Decision Log"),
     ];
@@ -91,35 +90,42 @@ public sealed class GettingStarted
     {
         if (!State.Guiding || State.ChecklistHidden) return;
         var done = Checklist.All.Count(State.IsDone);
-        if (!ImGui.CollapsingHeader($"Getting started: {done} of {Items.Length} done###gettingStarted",
-                ImGuiTreeNodeFlags.DefaultOpen)) return;
-        using (ImRaii.PushIndent())
+        using var card = Theme.Card("##gettingStartedCard", done == Items.Length ? Tone.Success : Tone.Info);
+        ImGui.AlignTextToFramePadding();
+        var shown = ImGui.TreeNodeEx("Getting started###gettingStarted", ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.NoTreePushOnOpen);
+        ImGui.SameLine();
+        ImGui.ProgressBar((float)done / Items.Length, new Vector2(Widgets.Px(160), ImGui.GetFrameHeight()), $"{done} of {Items.Length}");
+        ImGui.SameLine();
+        if (ImGui.Button("Hide checklist"))
         {
+            State.ChecklistHidden = true;
+            plugin.MarkDirty();
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("You can bring it back from the About tab.");
+        if (!shown) return;
+        // Side by side when there is room: the list below should not start halfway down the window.
+        using (var table = ImRaii.Table("##steps", ImGui.GetContentRegionAvail().X < Widgets.Px(760) ? 1 : 2, ImGuiTableFlags.SizingStretchSame))
+        {
+            if (!table.Success) return;
             foreach (var (item, label, hint, tab) in Items)
             {
+                ImGui.TableNextColumn();
                 using var id = ImRaii.PushId(item.ToString());
                 var ticked = State.IsDone(item);
-                using (ImRaii.PushColor(ImGuiCol.Text, ticked ? Theme.Success : Theme.Muted))
-                    ImGui.TextUnformatted(ticked ? "[x]" : "[ ]");
+                ImGui.AlignTextToFramePadding();
+                Theme.Icon(ticked ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.Circle, ticked ? Theme.Success : Theme.Muted);
                 ImGui.SameLine();
                 using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted, ticked)) ImGui.TextUnformatted(label);
                 if (ImGui.IsItemHovered()) ImGui.SetTooltip(hint);
                 if (ticked) continue;
                 ImGui.SameLine();
-                if (ImGui.SmallButton("Show me")) RequestedTab = tab;
+                if (ImGui.Button("Show me")) RequestedTab = tab;
                 if (ImGui.IsItemHovered()) ImGui.SetTooltip(hint);
             }
-            if (done == Items.Length)
-                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success))
-                    ImGui.TextWrapped("All done! You know your way around now, and I couldn't be prouder.");
-            if (ImGui.SmallButton("Hide checklist"))
-            {
-                State.ChecklistHidden = true;
-                plugin.MarkDirty();
-            }
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("You can bring it back from the About tab.");
         }
-        ImGuiHelpers.ScaledDummy(2);
+        if (done == Items.Length)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success))
+                ImGui.TextWrapped("All done! You know your way around now, and I couldn't be prouder.");
     }
 
     /// <summary>One sentence per main tab, in Tataru's voice; also the welcome guide's tour.</summary>
@@ -139,22 +145,17 @@ public sealed class GettingStarted
         if (!State.Guiding || State.TipsSeen.Contains(tab)) return;
         var text = TabTips.FirstOrDefault(t => t.Tab == tab).Text;
         if (text == null) return;
-        using var colour = ImRaii.PushColor(ImGuiCol.ChildBg, Theme.Info * new Vector4(1, 1, 1, 0.12f));
-        var height = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().WindowPadding.Y * 2;
-        using (var child = ImRaii.Child("##tip" + tab, new Vector2(0, height), true))
-        {
-            if (child.Success)
-            {
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(text);
-                ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X -
-                    ImGui.CalcTextSize("Got it").X - ImGui.GetStyle().FramePadding.X * 2));
-                if (ImGui.SmallButton("Got it"))
-                {
-                    State.TipsSeen.Add(tab);
-                    plugin.MarkDirty();
-                }
-            }
-        }
+        using var card = Theme.Card("##tip" + tab, Tone.Info);
+        ImGui.AlignTextToFramePadding();
+        Theme.Icon(FontAwesomeIcon.Lightbulb, Theme.Info);
+        ImGui.SameLine();
+        var button = ImGui.CalcTextSize("Got it").X + ImGui.GetStyle().FramePadding.X * 2;
+        var end = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - button;
+        using (ImRaii.TextWrapPos(end - ImGui.GetStyle().ItemSpacing.X)) ImGui.TextWrapped(text);
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), end));
+        if (!ImGui.Button("Got it")) return;
+        State.TipsSeen.Add(tab);
+        plugin.MarkDirty();
     }
 }

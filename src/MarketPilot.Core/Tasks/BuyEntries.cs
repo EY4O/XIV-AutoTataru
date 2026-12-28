@@ -18,10 +18,19 @@ public static class BuyEntries
     /// The strictest limits win: the lowest set ceiling, the set item budgets added together, and overshoot only
     /// when every entry allows it. A limit left at 0 never loosens another entry's limit.
     /// </summary>
+    /// <remarks>
+    /// Market-board entries only. A currency-shop entry (M20, D-125) has no gil price, so price scans, routes and market
+    /// runs must never see it; they all start here.
+    /// </remarks>
     public static IReadOnlyList<MergedBuy> Merge(BuyingSettings settings) => settings.Items
-        .Where(settings.Active)
+        .Where(i => i.Source == BuySource.Market && settings.Active(i))
         .GroupBy(i => (i.ItemId, i.Hq))
         .Select(g => Combine(g.ToList()))
+        .ToList();
+
+    /// <summary>The active currency-shop entries, in list order (M20, D-125). They are never combined: each names its own exchange.</summary>
+    public static IReadOnlyList<BuyItem> CurrencyShop(BuyingSettings settings) => settings.Items
+        .Where(i => i.Source == BuySource.CurrencyShop && settings.Active(i))
         .ToList();
 
     private static MergedBuy Combine(List<BuyItem> sources)
@@ -37,6 +46,9 @@ public static class BuyEntries
 
         var stock = first.KeepInStock;
         var quantity = stock ? sources.Max(s => (long)s.Quantity) : sources.Sum(s => (long)s.Quantity);
+        if (!stock && quantity > BuyItem.MaxQuantity)
+            return new(first, sources, $"Together the entries for this item ask for {quantity:N0}, over the " +
+                $"{BuyItem.MaxQuantity:N0} one run can buy. Lower a quantity or switch one of them off.");
         var ceilings = sources.Where(s => s.MaxUnitPrice > 0).Select(s => s.MaxUnitPrice).ToList();
         var budgets = sources.Where(s => s.MaxSpend > 0).Sum(s => (long)s.MaxSpend);
         var combined = new BuyItem

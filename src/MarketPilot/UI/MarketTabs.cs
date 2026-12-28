@@ -6,10 +6,8 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility;
-using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility.Raii;
 using MarketPilot.Core.Config;
 using MarketPilot.Core.Game;
@@ -27,9 +25,10 @@ public sealed class MarketTabs(Plugin plugin)
 
     public void DrawInventory()
     {
-        ImGui.TextWrapped("Main inventory bags only. Right-click an item name to add it to the sell list or open Universalis.");
-        ImGui.TextDisabled(plugin.Observations.InventoryReadAt is { } time ? $"Observed {time.ToLocalTime():HH:mm:ss}" : "Log in to read inventory.");
         Filter(0);
+        ImGui.SameLine();
+        ImGui.TextDisabled("Main bags only" + (plugin.Observations.InventoryReadAt is { } time
+            ? $", read at {time.ToLocalTime():HH:mm:ss}." : ". Log in to read them."));
         Table("inventory", ["Item", "Quality", "Quantity", "Bag", "Slot"],
             plugin.Observations.Inventory.Select(i => new Row(i.ItemId, i.Hq,
                 [i.Name, i.Hq ? "HQ" : "NQ", i.Quantity, i.Container, i.Slot + 1])), filters[0]);
@@ -60,19 +59,16 @@ public sealed class MarketTabs(Plugin plugin)
         if (plugin.Observations.Roster.Error is { } error) ImGui.TextColored(Theme.Danger, error);
         if (records.Count == 0)
         {
-            ImGui.TextWrapped(character == null ? "Log in to see your retainers." :
-                "No retainers saved yet. Open a summoning bell to read your retainer list.");
+            Theme.Empty(FontAwesomeIcon.Users, character == null ? "Log in to see your retainers" : "No retainers seen yet",
+                "Open a summoning bell once and I will read your retainer list.");
             return;
         }
 
         // Summary strip.
         var totals = RetainerView.Summarize(records);
-        ImGui.Text($"{totals.Gil:N0} gil   ·   {totals.Selling} of {totals.Slots} slots selling   ·   {totals.Available} of {totals.Total} retainers active");
-        ImGui.SameLine(); ImGui.TextDisabled("(?)");
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Listings update while each retainer's market is open (Sell All, AutoRetainer turns, or opening it yourself).\n" +
-                "Saved listings are display only and labelled with their age; selling always re-reads the game.\n" +
-                "Market: the newest in-game comparison from a sell run; Universalis is a labelled fallback.");
+        Theme.Tiles(("Gil on retainers", totals.Gil.ToString("N0"), Tone.Accent),
+            ("Slots selling", $"{totals.Selling} of {totals.Slots}", Tone.Neutral),
+            ("Retainers active", $"{totals.Available} of {totals.Total}", Tone.Neutral));
 
         // Toolbar.
         ImGui.BeginDisabled(plugin.Observations.Comparing);
@@ -85,15 +81,19 @@ public sealed class MarketTabs(Plugin plugin)
             ImGui.TextColored(Theme.Danger, plugin.Observations.ComparisonStatus);
         else ImGui.TextDisabled(plugin.Observations.Comparing ? "checking…" :
             plugin.Observations.LastComparisonAt is { } checkedAt ? $"checked {Age(checkedAt)}" : "not checked");
-        ImGui.SameLine(); ImGui.SetNextItemWidth(260 * ImGuiHelpers.GlobalScale);
+        Widgets.SameLineIfRoom(Widgets.Px(260)); ImGui.SetNextItemWidth(Widgets.Px(260));
         ImGui.InputTextWithHint("##retainerFilter", "Filter retainer or item", ref retainerFilter, 128);
-        ImGui.Checkbox("Show inactive", ref showUnavailable);
+        Widgets.SameLineIfRoom(Widgets.Px(330)); ImGui.Checkbox("Show inactive", ref showUnavailable);
         ImGui.SameLine(); ImGui.Checkbox("Flat list", ref flatList);
         ImGui.SameLine(); var expandAll = ImGuiComponents.IconButton("expandAll", FontAwesomeIcon.PlusSquare);
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Expand all");
         ImGui.SameLine(); var collapseAll = ImGuiComponents.IconButton("collapseAll", FontAwesomeIcon.MinusSquare);
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Collapse all");
-        ImGui.Separator();
+        ImGui.SameLine(); ImGui.TextDisabled("(?)");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Listings update while each retainer's market is open (Sell All, AutoRetainer turns, or opening it yourself).\n" +
+                "Saved listings are display only and labelled with their age; selling always re-reads the game.\n" +
+                "Market: the newest in-game comparison from a sell run; Universalis is a labelled fallback.");
 
         var rows = RetainerView.Filter(records, retainerFilter, showUnavailable);
         var ownNames = records.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -104,46 +104,53 @@ public sealed class MarketTabs(Plugin plugin)
             return;
         }
 
-        var scale = ImGuiHelpers.GlobalScale;
-        float gilColumn = 330 * scale, sellingColumn = 470 * scale;
-        ImGui.TextDisabled("Retainer");
-        ImGui.SameLine(gilColumn); ImGui.TextDisabled("Gil");
-        ImGui.SameLine(sellingColumn); ImGui.TextDisabled("Items selling");
         foreach (var row in rows)
         {
             var record = row.Record;
             using var id = ImRaii.PushId(record.RetainerId.ToString());
-            if (!record.Available)
-            {
-                ImGui.TextDisabled($"      {record.Name} · inactive");
-                ImGui.SameLine(gilColumn); ImGui.TextDisabled("—");
-                ImGui.SameLine(sellingColumn); ImGui.TextDisabled("—");
-                continue;
-            }
             if (expandAll || row.MatchedItem) open.Add(record.RetainerId);
             if (collapseAll) open.Remove(record.RetainerId);
-            ImGui.SetNextItemOpen(open.Contains(record.RetainerId), ImGuiCond.Always);
-            var expanded = ImGui.TreeNodeEx("##node", ImGuiTreeNodeFlags.SpanFullWidth, record.Name);
-            if (ImGui.IsItemClicked()) { if (!open.Remove(record.RetainerId)) open.Add(record.RetainerId); }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(record.ListingsObservedAt is { } seen
-                    ? $"Listings observed {Age(seen)} ({seen.ToLocalTime():yyyy-MM-dd HH:mm})."
-                    : "Never observed: open this retainer's market or run Sell All.");
-            ImGui.SameLine(gilColumn); ImGui.Text(record.Gil.ToString("N0"));
-            ImGui.SameLine(sellingColumn);
-            var observed = record.ListingsObservedAt != null;
-            ImGui.ProgressBar(observed ? record.Listings.Length / 20f : 0f, new Vector2(140 * scale, ImGui.GetTextLineHeight()),
-                observed ? $"{record.Listings.Length} / 20" : "? / 20");
-            // The game's own count lags after our listings (D-035); show it when it differs.
-            if (observed && record.NativeCount != record.Listings.Length)
-            { ImGui.SameLine(); ImGui.TextDisabled($"(game: {record.NativeCount})"); }
-            if (!expanded) continue;
-            if (!observed) ImGui.TextDisabled("Never observed: open this retainer's market or run Sell All.");
-            else if (record.Listings.Length == 0) ImGui.TextDisabled("Nothing listed.");
-            else Table($"listings{record.RetainerId}", ["Item", "Qty", "Price", "Market", "Min", "Set"],
-                ListingRows(record, ownNames, false), row.MatchedItem ? retainerFilter : "", scroll: false);
-            ImGui.TreePop();
+            using (Theme.Card("##retainer")) DrawRetainer(row, ownNames);
         }
+    }
+
+    /// <summary>One retainer's card: name, gil, slots and age on one line, with the listings under it when opened.</summary>
+    private void DrawRetainer(RetainerView.Row row, IReadOnlySet<string> ownNames)
+    {
+        var record = row.Record;
+        var left = ImGui.GetCursorPosX();
+        var wide = ImGui.GetContentRegionAvail().X;
+        void Column(float share) { ImGui.SameLine(); ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), left + wide * share)); }
+        ImGui.AlignTextToFramePadding();
+        if (!record.Available)
+        {
+            ImGui.TextDisabled(record.Name);
+            Column(0.28f); Theme.Pill("Inactive", Tone.Neutral);
+            return;
+        }
+        ImGui.SetNextItemOpen(open.Contains(record.RetainerId), ImGuiCond.Always);
+        var expanded = ImGui.TreeNodeEx("##node", ImGuiTreeNodeFlags.SpanAvailWidth | ImGuiTreeNodeFlags.AllowItemOverlap |
+            ImGuiTreeNodeFlags.NoTreePushOnOpen, record.Name);
+        if (ImGui.IsItemClicked()) { if (!open.Remove(record.RetainerId)) open.Add(record.RetainerId); }
+        Column(0.28f); ImGui.TextUnformatted($"{record.Gil:N0} gil");
+        Column(0.48f);
+        var observed = record.ListingsObservedAt != null;
+        ImGui.ProgressBar(observed ? record.Listings.Length / 20f : 0f, new Vector2(Widgets.Px(160), ImGui.GetFrameHeight()),
+            observed ? $"{record.Listings.Length} / 20 slots" : "? / 20 slots");
+        // The game's own count lags after our listings (D-035); show it when it differs.
+        if (observed && record.NativeCount != record.Listings.Length)
+        { ImGui.SameLine(); ImGui.TextDisabled($"(game: {record.NativeCount})"); }
+        Column(0.78f);
+        ImGui.TextDisabled(record.ListingsObservedAt is { } seen ? $"seen {Age(seen)}" : "never seen");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(record.ListingsObservedAt is { } at
+                ? $"Listings observed {Age(at)} ({at.ToLocalTime():yyyy-MM-dd HH:mm})."
+                : "Never observed: open this retainer's market or run Sell All.");
+        if (!expanded) return;
+        if (!observed) ImGui.TextDisabled("Never observed: open this retainer's market or run Sell All.");
+        else if (record.Listings.Length == 0) ImGui.TextDisabled("Nothing listed.");
+        else Table($"listings{record.RetainerId}", ["Item", "Qty", "Price", "Market", "Min", "Set"],
+            ListingRows(record, ownNames, false), row.MatchedItem ? retainerFilter : "", scroll: false, widths: [260, 50, 90, 120, 100, 90]);
     }
 
     private IEnumerable<Row> ListingRows(RetainerRecord record, IReadOnlySet<string> ownNames, bool flat)
@@ -154,7 +161,8 @@ public sealed class MarketTabs(Plugin plugin)
             var quality = l.Hq ? ItemQuality.HqOnly : ItemQuality.NqOnly;
             var entry = entries.FirstOrDefault(i => i.ItemId == l.ItemId && i.Quality == quality) ??
                         entries.FirstOrDefault(i => i.ItemId == l.ItemId && i.Quality == ItemQuality.Any);
-            var market = MarketCell(l, entry?.MinPrice, ownNames);
+            var (min, minCell) = MinFor(entry, l);
+            var market = MarketCell(l, min, ownNames);
             plugin.Configuration.ListingStamps.TryGetValue($"{record.RetainerId}:{l.Slot}", out var stamp);
             DateTimeOffset? setAt = stamp != null && stamp.ItemId == l.ItemId && stamp.Hq == l.Hq &&
                 stamp.Quantity == l.Quantity && stamp.Price == l.UnitPrice ? stamp.At : null;
@@ -162,9 +170,24 @@ public sealed class MarketTabs(Plugin plugin)
                 Tooltip: setAt is { } t ? $"Listed or repriced by AutoTataru {Age(t)}." : "Not set by AutoTataru.");
             var name = l.Hq ? l.Name + " HQ" : l.Name;
             yield return flat
-                ? new Row(l.ItemId, l.Hq, [name, record.Name, l.Quantity, l.UnitPrice, market, entry?.MinPrice, set])
-                : new Row(l.ItemId, l.Hq, [name, l.Quantity, l.UnitPrice, market, entry?.MinPrice, set]);
+                ? new Row(l.ItemId, l.Hq, [name, record.Name, l.Quantity, l.UnitPrice, market, minCell, set])
+                : new Row(l.ItemId, l.Hq, [name, l.Quantity, l.UnitPrice, market, minCell, set]);
         }
+    }
+
+    /// <summary>
+    /// A listing's floor for the Min column and the Market badge: the entry's typed minimum, or what the automatic one
+    /// last came to for this item and quality (D-122). Always a Cell, so the column sorts as one type.
+    /// </summary>
+    private (uint? Value, Cell? Cell) MinFor(SellItem? entry, RetainerListing listing)
+    {
+        if (entry == null) return (null, null);
+        if (entry.MinPrice is { } typed) return (typed, new Cell(typed.ToString("N0"), typed));
+        if (!plugin.Settings.Selling.AutomaticMinPrice) return (null, null);
+        return plugin.AutoFloors.Get(listing.ItemId, listing.Hq) is { Floor: { } floor } last
+            ? (floor, new Cell($"Auto {floor:N0}", floor,
+                Tooltip: $"Automatic minimum price from the comparison {Age(last.At)} ({last.Reason}). Every run works it out again."))
+            : (null, new Cell("Auto", 0u, Tooltip: "Automatic minimum price: worked out when a sell run compares this item."));
     }
 
     /// <summary>Badge from the newest in-game comparison; Universalis (own retainers excluded by name) as labelled fallback.</summary>
@@ -209,12 +232,29 @@ public sealed class MarketTabs(Plugin plugin)
 
     public void DrawHistory()
     {
-        HistoryNotice();
+        if (plugin.Observations.History.Error is { } error)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Danger)) ImGui.TextWrapped(error);
+        var tiles = ImGui.GetCursorPos();
+        ImGui.Dummy(new Vector2(0, historyTiles)); // filled in below, once the filters have been read
         Filter(2);
         ImGui.SameLine(); ImGui.Checkbox("Group by item", ref groupHistory);
+        ImGui.SameLine(); ImGui.TextDisabled("(?)");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Amounts are after fees.\nWindow: the actual sale time and buyer (hover When).\n" +
+                "Confirmed: when the sale notice was received.\nInferred: worked out from listings and gil.\n" +
+                "History is collected during Sell All and AutoRetainer visits.");
         var sales = FilterSales(0).Where(s => filters[2].Length == 0 ||
             $"{s.Name} {s.ItemId} {(s.Hq ? "HQ" : "NQ")} {s.Retainer ?? "Unknown"} {s.Source} {s.World} {s.Buyer}"
                 .Contains(filters[2], StringComparison.OrdinalIgnoreCase)).OrderByDescending(s => s.Time).ToArray();
+        var below = ImGui.GetCursorPos();
+        ImGui.SetCursorPos(tiles);
+        Theme.Tiles(("Earned, after fees", $"{sales.Sum(s => s.NetTotal):N0} gil", Tone.Accent),
+            ("Items sold", $"{sales.Sum(s => (long)s.Quantity):N0}", Tone.Neutral), ("Sales", $"{sales.Length:N0}", Tone.Neutral));
+        historyTiles = ImGui.GetCursorPosY() - tiles.Y - ImGui.GetStyle().ItemSpacing.Y;
+        ImGui.SetCursorPos(below);
+        if (plugin.Observations.Roster.Taxes is not { } tax || tax.ValidUntil <= DateTimeOffset.UtcNow)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted))
+                ImGui.TextWrapped("Inference needs current taxes: view market tax rates at a retainer vocate on your home world, then visit retainers.");
         var rows = groupHistory
             ? sales.GroupBy(s => (s.ItemId, s.Hq)).Select(g =>
             {
@@ -239,29 +279,23 @@ public sealed class MarketTabs(Plugin plugin)
                      : $"{(s.Source == SaleSource.Inferred ? "Detected" : "Notice received")} {s.Time.ToLocalTime():yyyy-MM-dd HH:mm:ss}; actual sale time unavailable."),
                  s.Source.ToString()], s.Id.ToString()));
         Table(groupHistory ? "historyGrouped" : "history", ["Item", "HQ", "Qty", groupHistory ? "Avg price" : "Unit price", "Total", "Retainer", "When", "Source"],
-            rows, "", bottomSpace: ImGui.GetFrameHeightWithSpacing(), widths: [200, 30, 45, 85, 100, 135, 110, 125]);
-        ImGui.TextDisabled($"{sales.Sum(s => (long)s.Quantity):N0} items sold across all retainers worth {sales.Sum(s => s.NetTotal):N0} gil (after fees; current filters).");
+            rows, "", widths: [220, 40, 55, 100, 110, 135, 110, 125], newestFirst: 6);
     }
 
-    private void HistoryNotice()
-    {
-        ImGui.TextWrapped("Amounts are after fees. Window = actual sale time and buyer (hover When); Confirmed = notice receipt; Inferred = detection from listings and gil. History is collected during Sell All and AutoRetainer visits.");
-        if (plugin.Observations.Roster.Taxes is not { } tax || tax.ValidUntil <= DateTimeOffset.UtcNow)
-            ImGui.TextDisabled("Inference needs current taxes: view market tax rates at a retainer vocate on your home world, then visit retainers.");
-        if (plugin.Observations.History.Error is { } error) ImGui.TextWrapped(error);
-    }
+    /// <summary>How tall the sale figures were when last drawn; they sit above the filters that decide them.</summary>
+    private float historyTiles;
 
     private void Filter(int index)
     {
-        ImGui.SetNextItemWidth(340);
+        ImGui.SetNextItemWidth(Widgets.Px(300));
         ImGui.InputTextWithHint($"##filter{index}", "Filter name, retainer, quality or item ID", ref filters[index], 128);
     }
 
     private IEnumerable<SaleRecord> FilterSales(int index)
     {
-        ImGui.SetNextItemWidth(160);
+        Widgets.SameLineIfRoom(Widgets.Px(270)); ImGui.SetNextItemWidth(Widgets.Px(130));
         ImGui.InputTextWithHint($"##from{index}", "From yyyy-MM-dd", ref fromDates[index], 10);
-        ImGui.SameLine(); ImGui.SetNextItemWidth(160);
+        ImGui.SameLine(); ImGui.SetNextItemWidth(Widgets.Px(130));
         ImGui.InputTextWithHint($"##to{index}", "To yyyy-MM-dd", ref toDates[index], 10);
         var fromOk = DateOnly.TryParseExact(fromDates[index], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var from);
         var toOk = DateOnly.TryParseExact(toDates[index], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var to);
@@ -274,27 +308,33 @@ public sealed class MarketTabs(Plugin plugin)
     }
 
     private void Table(string id, string[] columns, IEnumerable<Row> source, string filter, bool scroll = true,
-        float bottomSpace = 0, float[]? widths = null)
+        float[]? widths = null, int newestFirst = -1)
     {
         var rows = source.Where(r => filter.Length == 0 || r.ItemId.ToString().Contains(filter) ||
             r.Cells.Any(c => c?.ToString()?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true)).ToList();
-        if (scroll) ImGui.TextDisabled($"{rows.Count} rows. Click column headers to sort; right-click an item name for actions.");
+        if (scroll && rows.Count == 0)
+        {
+            Theme.Empty(FontAwesomeIcon.Search, "Nothing to show", "There is nothing here yet, or no row matches the filter.");
+            return;
+        }
+        if (scroll) ImGui.TextDisabled($"{rows.Count:N0} rows. Click a column header to sort; right-click an item for actions.");
         // Nested tables (inside an expanded retainer) size to their rows instead of scrolling.
-        var flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.Resizable |
-            ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.Sortable;
+        var flags = ImGuiTableFlags.RowBg | Widgets.TableLines | ImGuiTableFlags.Resizable |
+            (scroll ? ImGuiTableFlags.SizingFixedFit : ImGuiTableFlags.SizingStretchProp) | ImGuiTableFlags.Sortable;
         if (scroll) flags |= ImGuiTableFlags.ScrollY | ImGuiTableFlags.ScrollX;
-        using var table = ImRaii.Table(id, columns.Length + 1, flags,
-            new Vector2(0, bottomSpace > 0 ? Math.Max(60, ImGui.GetContentRegionAvail().Y - bottomSpace) : 0));
+        using var table = ImRaii.Table(id + "Rows", columns.Length, flags,
+            new Vector2(0, scroll ? Math.Max(ImGui.GetContentRegionAvail().Y, ImGui.GetFrameHeightWithSpacing() * 6) : 0));
         if (!table.Success) return;
-        if (scroll) ImGui.TableSetupScrollFreeze(2, 1);
-        ImGui.TableSetupColumn("Icon", ImGuiTableColumnFlags.NoSort | ImGuiTableColumnFlags.WidthFixed, 28);
-        for (var i = 0; i < columns.Length; i++) ImGui.TableSetupColumn(columns[i], ImGuiTableColumnFlags.WidthFixed,
-            widths != null ? widths[i] * ImGuiHelpers.GlobalScale : i == 0 ? 220 : 140);
+        if (scroll) ImGui.TableSetupScrollFreeze(1, 1);
+        // Nested tables share the width they have; the others keep theirs and scroll sideways when the window is narrow.
+        for (var i = 0; i < columns.Length; i++) ImGui.TableSetupColumn(columns[i],
+            (scroll ? ImGuiTableColumnFlags.WidthFixed : ImGuiTableColumnFlags.WidthStretch) | (i == newestFirst ? ImGuiTableColumnFlags.DefaultSort | ImGuiTableColumnFlags.PreferSortDescending : 0),
+            Widgets.Px(widths != null ? widths[i] : i == 0 ? 260 : 130));
         ImGui.TableHeadersRow();
         var sort = ImGui.TableGetSortSpecs();
         if (!sort.IsNull && sort.SpecsCount > 0)
         {
-            var column = sort.Specs.ColumnIndex - 1;
+            var column = sort.Specs.ColumnIndex;
             var descending = sort.Specs.SortDirection == ImGuiSortDirection.Descending;
             if (column >= 0 && column < columns.Length)
                 rows.Sort((a, b) => descending ? Compare(b.Cells[column], a.Cells[column]) : Compare(a.Cells[column], b.Cells[column]));
@@ -304,19 +344,14 @@ public sealed class MarketTabs(Plugin plugin)
         {
             var row = rows[index];
             using var rowId = ImRaii.PushId(row.Key ?? index.ToString());
-            ImGui.TableNextRow(); ImGui.TableNextColumn();
-            if (plugin.Items.Get(row.ItemId) is { } info)
-            {
-                var lookup = new GameIconLookup(info.Icon, row.Hq);
-                var texture = Plugin.TextureProvider.GetFromGameIcon(lookup).GetWrapOrDefault();
-                if (texture != null) ImGui.Image(texture.Handle, new Vector2(24, 24));
-            }
+            ImGui.TableNextRow();
             for (var column = 0; column < row.Cells.Length; column++)
             {
                 ImGui.TableNextColumn();
                 if (column == 0)
                 {
-                    ImGui.Selectable(Format(row.Cells[column]));
+                    ImGui.AlignTextToFramePadding();
+                    Widgets.ItemRow(plugin, row.ItemId, row.Hq, Format(row.Cells[column]), false);
                     if (ImGui.BeginPopupContextItem("actions"))
                     {
                         try
@@ -336,10 +371,12 @@ public sealed class MarketTabs(Plugin plugin)
                 {
                     if (cell.Pill is { } tone) Theme.Pill(cell.Text, tone);
                     else if (cell.Color is { } color) ImGui.TextColored(color, cell.Text);
-                    else ImGui.Text(cell.Text);
+                    else if (cell.SortKey is IConvertible and not string) Widgets.Number(cell.Text);
+                    else ImGui.TextUnformatted(cell.Text);
                     if (cell.Tooltip != null && ImGui.IsItemHovered()) ImGui.SetTooltip(cell.Tooltip);
                 }
-                else ImGui.Text(Format(row.Cells[column]));
+                else if (row.Cells[column] is IConvertible number and not string) Widgets.Number(Format(number));
+                else ImGui.TextUnformatted(Format(row.Cells[column]));
             }
         }
     }
@@ -349,7 +386,7 @@ public sealed class MarketTabs(Plugin plugin)
     private static string Format(object? value) => value switch
     {
         null => "—", DateTimeOffset time => time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
-        decimal number => number.ToString("N2"), _ => value.ToString() ?? "—",
+        decimal number => number.ToString("N2"), int or uint or long or ulong => string.Format("{0:N0}", value), _ => value.ToString() ?? "—",
     };
     private static DateTimeOffset? UploadTime(long? milliseconds) => milliseconds is > 0 and <= 253402300799999
         ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds.Value) : null;

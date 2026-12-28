@@ -20,13 +20,15 @@ public sealed class FloorPrefill(Plugin plugin, PriceCommand pricing) : IDisposa
 
     public void Enqueue(SellItem item, bool hq)
     {
+        // With the automatic minimum on (D-122) the run works the floor out; nothing is fetched or written here.
+        if (plugin.Settings.Selling.AutomaticMinPrice) return;
         if (item.MinPrice != null || item.Quality == ItemQuality.Any || plugin.Halt.IsHalted ||
             plugin.CurrentCharacter is not { } character || Worlds.HomeName is not { Length: > 0 } home ||
             queue.Count >= 32 || active?.Item == item || queue.Any(r => r.Item == item)) return;
         queue.Enqueue(new(item, hq, character.ContentId, item.MinPriceRevision, home));
     }
 
-    private bool StillCurrent(Request request) => !plugin.Halt.IsHalted &&
+    private bool StillCurrent(Request request) => !plugin.Halt.IsHalted && !plugin.Settings.Selling.AutomaticMinPrice &&
         plugin.CurrentCharacter?.ContentId == request.Character && request.Item.MinPrice == null &&
         request.Item.MinPriceRevision == request.Revision &&
         request.Item.Quality == (request.Hq ? ItemQuality.HqOnly : ItemQuality.NqOnly) &&

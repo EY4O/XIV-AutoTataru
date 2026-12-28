@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
@@ -48,8 +49,8 @@ internal static class Theme
             ? rgb : 0xE0A63A);
 
     // Neutral dark surfaces shared by every accent (mockup approved 2026-09-24).
-    private static readonly Vector4 Background = Rgb(0x15161B, 0.98f), Surface = Rgb(0x1D1E25), Frame = Rgb(0x24252D),
-        FrameHover = Rgb(0x2E2F39), FramePress = Rgb(0x383A45), Line = Rgb(0x2C2D36), ButtonFill = Rgb(0x2A2B34),
+    private static readonly Vector4 Background = Rgb(0x15161B, 0.98f), Surface = Rgb(0x1D1E25), Frame = Rgb(0x2A2B35),
+        FrameHover = Rgb(0x343541), FramePress = Rgb(0x3E404D), Line = Rgb(0x2C2D36), Edge = Rgb(0x3A3C49), ButtonFill = Rgb(0x2A2B34),
         ButtonHover = Rgb(0x353642), ButtonPress = Rgb(0x404150), DangerFill = Rgb(0xC9433F), White = new(1, 1, 1, 1);
 
     /// <summary>The colour for a meaning: tuned to the dark palette with the theme, Dalamud's own colours without.</summary>
@@ -81,7 +82,7 @@ internal static class Theme
         (ImGuiCol, Vector4)[] colors =
         [
             (ImGuiCol.WindowBg, Background), (ImGuiCol.ChildBg, new(0, 0, 0, 0)), (ImGuiCol.PopupBg, Surface with { W = 0.98f }),
-            (ImGuiCol.Border, Line), (ImGuiCol.BorderShadow, new(0, 0, 0, 0)),
+            (ImGuiCol.Border, Edge), (ImGuiCol.BorderShadow, new(0, 0, 0, 0)),
             (ImGuiCol.FrameBg, Frame), (ImGuiCol.FrameBgHovered, FrameHover), (ImGuiCol.FrameBgActive, FramePress),
             (ImGuiCol.TitleBg, Background), (ImGuiCol.TitleBgActive, Surface), (ImGuiCol.TitleBgCollapsed, Background),
             (ImGuiCol.MenuBarBg, Surface),
@@ -109,10 +110,18 @@ internal static class Theme
             (ImGuiStyleVar.WindowRounding, 8 * scale), (ImGuiStyleVar.ChildRounding, 6 * scale),
             (ImGuiStyleVar.FrameRounding, 5 * scale), (ImGuiStyleVar.PopupRounding, 6 * scale),
             (ImGuiStyleVar.ScrollbarRounding, 8 * scale), (ImGuiStyleVar.GrabRounding, 4 * scale),
-            (ImGuiStyleVar.TabRounding, 5 * scale), (ImGuiStyleVar.FrameBorderSize, 0),
+            (ImGuiStyleVar.TabRounding, 5 * scale), (ImGuiStyleVar.FrameBorderSize, scale),
         ];
         foreach (var (variable, value) in vars) ImGui.PushStyleVar(variable, value);
-        return new(colors.Length, vars.Length);
+        // Room to breathe (D-132): text no longer touches the edges of its cell, button or window.
+        (ImGuiStyleVar, Vector2)[] spaces =
+        [
+            (ImGuiStyleVar.WindowPadding, new(12, 10)), (ImGuiStyleVar.FramePadding, new(8, 4)),
+            (ImGuiStyleVar.ItemSpacing, new(8, 6)), (ImGuiStyleVar.ItemInnerSpacing, new(6, 4)),
+            (ImGuiStyleVar.CellPadding, new(6, 3)),
+        ];
+        foreach (var (variable, value) in spaces) ImGui.PushStyleVar(variable, value * scale);
+        return new(colors.Length, vars.Length + spaces.Length);
     }
 
     public static void Pop(Pushed pushed)
@@ -182,6 +191,7 @@ internal static class Theme
         ImRaii.PushColor(ImGuiCol.Button, fill, condition)
             .Push(ImGuiCol.ButtonHovered, Lighter(fill), condition)
             .Push(ImGuiCol.ButtonActive, Darker(fill), condition)
+            .Push(ImGuiCol.Border, Lighter(fill), condition)
             .Push(ImGuiCol.Text, text, condition);
 
     /// <summary>Dark text on a light accent and white on a dark one, so a player's own colour stays readable.</summary>
@@ -205,6 +215,7 @@ internal static class Theme
         var color = Color(tone);
         if (!On)
         {
+            ImGui.AlignTextToFramePadding();
             using (ImRaii.PushColor(ImGuiCol.Text, color)) ImGui.TextUnformatted(text);
             return;
         }
@@ -219,6 +230,143 @@ internal static class Theme
 
     /// <summary>How wide <see cref="Pill"/> draws <paramref name="text"/>, for layouts that reserve space.</summary>
     public static float PillWidth(string text) => ImGui.CalcTextSize(text).X + (On ? 16 * ImGuiHelpers.GlobalScale : 0);
+
+    /// <summary>The pill cut to fit <paramref name="maxWidth"/>, for a place that must not push its neighbours away.</summary>
+    public static void Pill(string text, Tone tone, float maxWidth)
+    {
+        var full = text;
+        while (text.Length > 1 && PillWidth(text) > maxWidth) text = text[..^(text.EndsWith('…') ? 2 : 1)] + "…";
+        Pill(text, tone);
+        if (text != full && ImGui.IsItemHovered()) ImGui.SetTooltip(full);
+    }
+
+    // ---------------------------------------------------------------- cards, tiles and empty states (D-132)
+
+    private static readonly Dictionary<uint, float> CardHeights = [];
+
+    /// <summary>How tall the card was when last drawn, or null before that. Views size the table above an editor from it.</summary>
+    public static float? CardHeight(string id) => CardHeights.TryGetValue(ImGui.GetID(id), out var height) ? height : null;
+
+    /// <summary>
+    /// A panel around what is drawn until it is disposed: a raised, rounded surface with a coloured edge for a tone, or
+    /// a plain border when the theme is off. The content sits in a one-column table, which gives it real margins on both
+    /// sides. The surface is drawn before the content, so it uses the height measured on the frame before.
+    /// </summary>
+    public static CardScope Card(string id, Tone tone = Tone.Neutral) => new(id, tone);
+
+    public readonly ref struct CardScope
+    {
+        private readonly uint key;
+        private readonly float top;
+        private readonly bool open;
+
+        internal CardScope(string id, Tone tone)
+        {
+            key = ImGui.GetID(id);
+            var scale = ImGuiHelpers.GlobalScale;
+            var start = ImGui.GetCursorScreenPos();
+            top = start.Y;
+            if (CardHeights.TryGetValue(key, out var height))
+            {
+                var end = start + new Vector2(ImGui.GetContentRegionAvail().X, height);
+                var draw = ImGui.GetWindowDrawList();
+                var rounding = On ? 7 * scale : 0;
+                var edge = tone == Tone.Neutral ? On ? Edge : ImGui.GetStyle().Colors[(int)ImGuiCol.Border] : Color(tone) with { W = 0.55f };
+                if (On)
+                {
+                    draw.AddRectFilled(start, end, ImGui.GetColorU32(Surface), rounding);
+                    if (tone != Tone.Neutral)
+                        draw.AddRectFilled(start, end, ImGui.GetColorU32(Color(tone) with { W = 0.03f }), rounding);
+                }
+                draw.AddRect(start, end, ImGui.GetColorU32(edge), rounding);
+            }
+            using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(12, 9) * scale))
+                open = ImGui.BeginTable(id, 1, ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoSavedSettings);
+            if (open) ImGui.TableNextColumn();
+        }
+
+        public void Dispose()
+        {
+            if (!open) return;
+            ImGui.EndTable();
+            CardHeights[key] = ImGui.GetCursorScreenPos().Y - top - ImGui.GetStyle().ItemSpacing.Y;
+        }
+    }
+
+    /// <summary>
+    /// Figures side by side, each on its own tile with a small label above it. Without the theme they are one line of text.
+    /// </summary>
+    public static void Tiles(params (string Label, string Value, Tone Tone)[] tiles)
+    {
+        if (!On)
+        {
+            ImGui.TextWrapped(string.Join("   ·   ", tiles.Select(t => $"{t.Label}: {t.Value}")));
+            return;
+        }
+        var scale = ImGuiHelpers.GlobalScale;
+        var pad = new Vector2(12, 7) * scale;
+        var line = ImGui.GetTextLineHeight();
+        var right = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+        for (var i = 0; i < tiles.Length; i++)
+        {
+            var (label, value, tone) = tiles[i];
+            var size = new Vector2(Math.Max(110 * scale, Math.Max(ImGui.CalcTextSize(label).X, ImGui.CalcTextSize(value).X) + pad.X * 2),
+                line * 2 + pad.Y * 2 + 2 * scale);
+            if (i > 0 && ImGui.GetItemRectMax().X + ImGui.GetStyle().ItemSpacing.X + size.X <= right) ImGui.SameLine();
+            var start = ImGui.GetCursorScreenPos();
+            var draw = ImGui.GetWindowDrawList();
+            draw.AddRectFilled(start, start + size, ImGui.GetColorU32(Frame), 6 * scale);
+            draw.AddText(start + pad, ImGui.GetColorU32(Muted), label);
+            draw.AddText(start + pad + new Vector2(0, line + 2 * scale),
+                ImGui.GetColorU32(tone == Tone.Neutral ? ImGui.GetStyle().Colors[(int)ImGuiCol.Text] : Color(tone)), value);
+            ImGui.Dummy(size);
+        }
+    }
+
+    /// <summary>A row of small choices, the chosen one in the accent; returns true when another one was pressed.</summary>
+    public static bool Chips(string id, string[] labels, ref int selected)
+    {
+        var changed = false;
+        using var scope = ImRaii.PushId(id);
+        for (var i = 0; i < labels.Length; i++)
+        {
+            if (i > 0) ImGui.SameLine(0, 4 * ImGuiHelpers.GlobalScale);
+            var chosen = i == selected;
+            using var fill = ImRaii.PushColor(ImGuiCol.Button, Color(Tone.Accent) with { W = 0.28f }, chosen)
+                .Push(ImGuiCol.Text, Muted, !chosen);
+            if (ImGui.Button(labels[i]) && !chosen) { selected = i; changed = true; }
+        }
+        return changed;
+    }
+
+    /// <summary>An icon from the icon font, as text in the given colour.</summary>
+    public static void Icon(FontAwesomeIcon icon, Vector4 color)
+    {
+        using var font = ImRaii.PushFont(UiBuilder.IconFont);
+        using var text = ImRaii.PushColor(ImGuiCol.Text, color);
+        ImGui.TextUnformatted(icon.ToIconString());
+    }
+
+    /// <summary>What an empty view says instead of an empty table: an icon, one line on what belongs here, and how to start.</summary>
+    public static void Empty(FontAwesomeIcon icon, string title, string hint)
+    {
+        ImGuiHelpers.ScaledDummy(18);
+        using (ImRaii.PushFont(UiBuilder.IconFont)) CenterNext(ImGui.CalcTextSize(icon.ToIconString()).X);
+        Icon(icon, AccentText);
+        CenterNext(ImGui.CalcTextSize(title).X);
+        ImGui.TextUnformatted(title);
+        using var muted = ImRaii.PushColor(ImGuiCol.Text, Muted);
+        CenterNext(ImGui.CalcTextSize(hint).X);
+        ImGui.TextWrapped(hint);
+    }
+
+    /// <summary>Moves the cursor so that an item this wide is centred in what is left of the line.</summary>
+    public static void CenterNext(float width) =>
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, (ImGui.GetContentRegionAvail().X - width) / 2));
+
+    /// <summary>Tints the current table row: for the selected entry, a group's header or a problem in the log.</summary>
+    public static void TintRow(Tone tone, float strength) =>
+        ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, ImGui.GetColorU32(Color(tone) with { W = strength }));
 
     /// <summary>A settings group heading: small, dim and upper case with the theme, and a plain title without.</summary>
     public static void Section(string title)

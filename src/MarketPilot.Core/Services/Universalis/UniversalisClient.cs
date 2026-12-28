@@ -18,6 +18,15 @@ public sealed class UniversalisClient(
     private DateTimeOffset nextRequest;
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(2);
 
+    /// <summary>The longest a caller waits for its turn after a "Retry-After"; a longer pause fails at once.</summary>
+    public static readonly TimeSpan MaxWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>The longest pause a "Retry-After" can ask for.</summary>
+    public static readonly TimeSpan MaxPause = TimeSpan.FromMinutes(15);
+
+    private static string Pause(TimeSpan time) =>
+        time < TimeSpan.FromMinutes(2) ? $"{time.TotalSeconds:0} seconds" : $"{time.TotalMinutes:0} minutes";
+
     /// <param name="scope">
     /// A world or data-centre name as Universalis spells them: the home world for selling, the data centre the player is
     /// on for buying (M15). The snapshot carries it, so callers can check what they were given.
@@ -39,6 +48,8 @@ public sealed class UniversalisClient(
             for (var attempt = 0; ; attempt++)
             {
                 var pause = nextRequest - now();
+                // Universalis asked for a long pause: say so at once instead of holding every caller in the queue (D-130).
+                if (pause > MaxWait) throw new HttpRequestException($"Universalis asked for a pause; try again in {Pause(pause)}.");
                 if (pause > TimeSpan.Zero) await wait(pause, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 nextRequest = now().AddSeconds(1);
@@ -52,7 +63,9 @@ public sealed class UniversalisClient(
                     {
                         var retryAfter = response.Headers.RetryAfter;
                         var backoff = retryAfter?.Delta ?? (retryAfter?.Date - now()) ?? TimeSpan.FromSeconds(1 << attempt);
-                        nextRequest = now() + (backoff > TimeSpan.FromSeconds(1) ? backoff : TimeSpan.FromSeconds(1));
+                        if (backoff < TimeSpan.FromSeconds(1)) backoff = TimeSpan.FromSeconds(1);
+                        if (backoff > MaxPause) backoff = MaxPause; // a broken header must not close the plugin's pricing for days
+                        nextRequest = now() + backoff;
                         if (attempt < 2) continue;
                     }
                     response.EnsureSuccessStatusCode();

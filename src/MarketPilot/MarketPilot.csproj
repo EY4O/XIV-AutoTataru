@@ -2,15 +2,15 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
     <!-- 0.9.x is the testing channel; 1.0.0 is the first full release. -->
-    <Version>0.9.0.0</Version>
+    <Version>0.9.1.0</Version>
     <!-- Manifest fields consumed by DalamudPackager 15.0.0 (its build targets list every one used here). -->
     <Author>Looneth</Author>
     <Name>AutoTataru</Name>
     <Punchline>Market board automation—buy and sell. One-gil undercuts, handled with extreme prejudice.</Punchline>
-    <Description>Tataru sells for your retainers and shops for your crafts. Sell All prices every listing from recent sales, never below the minimum you set, and reprices anything undercut, one retainer after another or during AutoRetainer's visits. The Buy List imports Teamcraft lists, counts what you already hold, and buys across your data centre within the price ceilings and budgets you choose; cross-world buying needs Lifestream and vnavmesh. Every decision is logged, and /taru stop halts at once. Buying currently needs the English game client.</Description>
+    <Description>Tataru sells for your retainers and shops for your crafts. Sell All prices every listing from recent sales, never below its minimum price, and reprices anything undercut, one retainer after another or during AutoRetainer's visits. The Buy List imports Teamcraft lists, counts what you already hold, and buys across your data centre within the price ceilings and budgets you choose, or from NPC shops for tomestones, scrips and other currencies; travelling needs Lifestream and vnavmesh. Every decision is logged, and /taru stop halts at once. Buying currently needs the English game client.</Description>
     <Tags>market;marketboard;retainer;selling;buying;teamcraft</Tags>
     <RepoUrl>https://github.com/EY4O/XIV-AutoTataru</RepoUrl>
-    <IconUrl>https://ey4o.github.io/XIV-Plugins/assets/autotataru-icon.png</IconUrl>
+    <IconUrl>https://xiv.eternalpose.io/assets/autotataru-icon.png</IconUrl>
     <!-- Bug reports go to GitHub issues rather than the installer's feedback form. -->
     <AcceptsFeedback>false</AcceptsFeedback>
   </PropertyGroup>

@@ -80,7 +80,7 @@ public sealed class InputWatcher : IDisposable
         }
 
         var s = settings();
-        if (Edge(s.EmergencyStopHotkey, ref stopWasDown))
+        if (Edge(IsStopDown(s), ref stopWasDown))
         {
             CancelCapture();
             addWasDown = IsDown(s.AddHoveredItemHotkey);
@@ -95,26 +95,26 @@ public sealed class InputWatcher : IDisposable
             return;
         }
 
-        if (Edge(s.AddHoveredItemHotkey, ref addWasDown) && CurrentOrRecentHover() is { } item)
+        if (Edge(IsDown(s.AddHoveredItemHotkey), ref addWasDown) && CurrentOrRecentHover() is { } item)
             AddHoveredPressed?.Invoke(item);
     }
 
-    private bool Edge(Hotkey hotkey, ref bool wasDown)
+    private static bool Edge(bool down, ref bool wasDown)
     {
-        var down = IsDown(hotkey);
         var pressed = down && !wasDown;
         wasDown = down;
         return pressed;
     }
 
-    private bool IsDown(Hotkey hotkey)
-    {
-        if (!hotkey.IsBound || !keyState.IsVirtualKeyValid(hotkey.KeyCode)) return false;
-        return keyState[hotkey.KeyCode]
-               && keyState[VirtualKey.CONTROL] == hotkey.Ctrl
-               && keyState[VirtualKey.SHIFT] == hotkey.Shift
-               && keyState[VirtualKey.MENU] == hotkey.Alt;
-    }
+    private bool IsDown(Hotkey hotkey) => Readable(hotkey) && hotkey.Pressed(keyState[hotkey.KeyCode],
+        keyState[VirtualKey.CONTROL], keyState[VirtualKey.SHIFT], keyState[VirtualKey.MENU]);
+
+    /// <summary>The stop also works while other modifier keys are held; the rule and its one exception are in Core (D-130).</summary>
+    private bool IsStopDown(SellingSettings s) => Readable(s.EmergencyStopHotkey) && s.EmergencyStopHotkey.PressedLoosely(
+        keyState[s.EmergencyStopHotkey.KeyCode], keyState[VirtualKey.CONTROL], keyState[VirtualKey.SHIFT],
+        keyState[VirtualKey.MENU], s.AddHoveredItemHotkey);
+
+    private bool Readable(Hotkey hotkey) => hotkey.IsBound && keyState.IsVirtualKeyValid(hotkey.KeyCode);
 
     private void PollCapture()
     {

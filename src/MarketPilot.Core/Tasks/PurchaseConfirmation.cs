@@ -26,6 +26,18 @@ public static partial class PurchaseConfirmation
         return null;
     }
 
+    /// <summary>The game's HQ mark in item names (Dalamud SeIconChar.HighQuality).</summary>
+    public const char HqMark = '\uE03C';
+
+    /// <summary>
+    /// Why the question names the wrong quality, or null (D-131). Only an HQ mark on a purchase of an NQ item refuses:
+    /// no HQ question has been recorded yet, so a missing mark on an HQ purchase proves nothing. The row that was clicked
+    /// has already been matched on quality, price, quantity and retainer.
+    /// </summary>
+    /// <param name="rawQuestion">The question before the game's symbols are taken out of it.</param>
+    public static string? QualityProblem(string rawQuestion, bool hq) =>
+        !hq && rawQuestion.Contains(HqMark) ? "The confirmation names an HQ item and this purchase is NQ" : null;
+
     /// <summary>Every whole number in the text. Groups of three digits joined by , . ' or a no-break space are one number.</summary>
     public static IReadOnlySet<ulong> Numbers(string text) => WholeNumber().Matches(text)
         .Select(m => ulong.TryParse(string.Concat(m.Value.Where(char.IsAsciiDigit)), NumberStyles.None,

@@ -32,7 +32,7 @@ public sealed unsafe class RetainerToolbar(Plugin plugin)
         if (!ImGui.Begin("###MarketPilotRetainerToolbar", Flags)) { ImGui.End(); return; }
 
         var runs = plugin.RetainerRuns;
-        var busy = runs.Running || plugin.Selling.Running || plugin.Buying.Running;
+        var busy = runs.Running || plugin.Selling.Running || plugin.Buying.Running || plugin.CurrencyRuns.Running;
         var halted = plugin.Halt.IsHalted;
         var s = plugin.Settings.Selling;
 

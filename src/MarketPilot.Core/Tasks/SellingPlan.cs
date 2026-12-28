@@ -25,22 +25,31 @@ public static class SellingPlan
         entries.FirstOrDefault(i => i.ItemId == id && i.Quality == (hq ? ItemQuality.HqOnly : ItemQuality.NqOnly)) ??
         entries.FirstOrDefault(i => i.ItemId == id && i.Quality == ItemQuality.Any);
 
+    /// <param name="only">
+    /// The one item and quality to plan for, or null for every entry (D-121). A sell run compares and then lists one
+    /// item at a time, so its quote is seconds old when it is used. Every other item and quality is passed over: no
+    /// skip, no log line, nothing added to <paramref name="skipped"/>. The reserve, the listing limit and own-listing
+    /// protection still read the whole Sell List and every retainer's listings.
+    /// </param>
     public static SellAction? Next(IReadOnlyList<SellItem> entries, SellingSettings settings,
         IReadOnlyList<StockSlot> stock, IReadOnlyList<RetainerListing> current, IReadOnlyList<RetainerListing> all,
         IReadOnlyDictionary<(uint, bool), MarketSnapshot> markets, string homeWorld, IReadOnlySet<string> ownNames,
         DateTimeOffset now, ISet<(uint, bool)> skipped, Action<string, string> log,
         IReadOnlyDictionary<(uint, bool), LiveMarketQuote>? liveQuotes = null, bool allowReprice = true,
-        ISet<(uint, bool)>? repriceNotes = null, ISet<(uint, bool)>? listingNotes = null)
+        ISet<(uint, bool)>? repriceNotes = null, ISet<(uint, bool)>? listingNotes = null,
+        (uint ItemId, bool Hq)? only = null, Func<uint, uint>? vendorSellPrice = null)
     {
         foreach (var item in entries.OrderBy(i => i.Priority).ThenBy(i => i.ItemName, StringComparer.OrdinalIgnoreCase))
         foreach (var hq in new[] { false, true })
         {
+            if (only is { } one && (item.ItemId, hq) != one) continue;
             if (Match(entries, item.ItemId, hq) != item || skipped.Contains((item.ItemId, hq))) continue;
             // Nothing can be listed or repriced for a quality this retainer neither holds nor lists: skip quietly.
             if (!stock.Any(s => s.ItemId == item.ItemId && s.Hq == hq) && !current.Any(l => l.ItemId == item.ItemId && l.Hq == hq))
             { skipped.Add((item.ItemId, hq)); continue; }
             void Skip(string reason) { if (skipped.Add((item.ItemId, hq))) log(item.ItemName, reason); }
-            if (item.SkipReason() is { } invalid) { Skip(invalid); continue; }
+            // Only a live comparison can work a floor out (D-122): without one, a typed minimum is still required.
+            if (item.SkipReason(liveQuotes != null && settings.AutomaticMinPrice) is { } invalid) { Skip(invalid); continue; }
             if (item.Temporary) { Skip("Temporary entries await verified sale attribution; skipped."); continue; }
             markets.TryGetValue((item.ItemId, hq), out var market);
             LivePriceResult result;
@@ -48,7 +57,8 @@ public static class SellingPlan
             {
                 if (!liveQuotes.TryGetValue((item.ItemId, hq), out var quote))
                 { Skip("No live comparison for this item/quality."); continue; }
-                result = LiveSellingPrice.Calculate(item, settings, hq, quote, market, homeWorld, now);
+                result = LiveSellingPrice.Calculate(item, settings, hq, quote, market, homeWorld, now,
+                    vendorSellPrice?.Invoke(item.ItemId) ?? 0);
             }
             else
             {

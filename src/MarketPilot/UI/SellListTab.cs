@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using MarketPilot.Core.Config;
 using MarketPilot.Game;
@@ -18,6 +19,12 @@ public sealed class SellListTab(Plugin plugin)
     private string filter = string.Empty;
     private IReadOnlyList<ItemInfo> results = [];
     private Guid? selectedId;
+    private readonly Widgets.Reveal reveal = new();
+
+    private const string EditorId = "##sellEditorCard";
+
+    /// <summary>An empty Min price is worked out by the run, not a reason to skip (D-122).</summary>
+    private bool Automatic => plugin.Settings.Selling.AutomaticMinPrice;
 
     public void Select(Guid id, bool characterList)
     {
@@ -35,22 +42,17 @@ public sealed class SellListTab(Plugin plugin)
         var list = plugin.ListFor(characterScope);
 
         DrawAddRow();
-        ImGui.Separator();
-        ImGui.SetNextItemWidth(340);
+        ImGui.SetNextItemWidth(Widgets.Px(340));
         ImGui.InputTextWithHint("##sellFilter", "Filter list: name, item ID, quality or status", ref filter, 128);
 
-        var editorHeight = selectedId != null && list.Any(i => i.Id == selectedId) ? 230f : 0f;
-        using (var child = ImRaii.Child("##sellTable", new Vector2(0, -editorHeight - 4)))
+        var selected = list.FirstOrDefault(i => i.Id == selectedId);
+        using (var child = ImRaii.Child("##sellTable", new Vector2(0, Widgets.HeightAbove(selected == null ? null : EditorId))))
         {
             if (child.Success) DrawTable(list);
         }
-
-        var selected = list.FirstOrDefault(i => i.Id == selectedId);
         if (selected != null)
-        {
-            ImGui.Separator();
-            DrawEditor(list, selected);
-        }
+            using (Theme.Card(EditorId, Tone.Accent)) DrawEditor(list, selected);
+        reveal.After(selected?.Id);
     }
 
     private void DrawScopeSelector((ulong ContentId, string Name)? character)
@@ -63,9 +65,7 @@ public sealed class SellListTab(Plugin plugin)
             if (ImGui.RadioButton(label, characterScope)) characterScope = true;
         }
 
-        ImGui.SameLine();
-        ImGui.TextDisabled("|");
-        ImGui.SameLine();
+        ImGui.SameLine(0, Widgets.Px(24));
         var toCharacter = plugin.Configuration.HoverAddsToCharacterList;
         if (ImGui.Checkbox("Hotkey adds to character list", ref toCharacter))
         {
@@ -76,7 +76,7 @@ public sealed class SellListTab(Plugin plugin)
 
     private void DrawAddRow()
     {
-        ImGui.SetNextItemWidth(320);
+        ImGui.SetNextItemWidth(Widgets.Px(340));
         ImGui.InputTextWithHint("##addSearch", "Add item: type a name or item ID", ref search, 100);
         if (search != lastSearch)
         {
@@ -84,8 +84,9 @@ public sealed class SellListTab(Plugin plugin)
             results = plugin.Items.Search(search);
         }
 
-        ImGui.SameLine();
-        ImGui.TextDisabled("or hover an item and press the hotkey / type /taru add");
+        const string hint = "or hover an item and press the hotkey / type /taru add";
+        Widgets.SameLineIfRoom(ImGui.CalcTextSize(hint).X);
+        ImGui.TextDisabled(hint);
 
         if (results.Count == 0) return;
         using var child = ImRaii.Child("##searchResults", new Vector2(0, Math.Min(results.Count, 6) * ImGui.GetFrameHeightWithSpacing() + 4), true);
@@ -96,6 +97,7 @@ public sealed class SellListTab(Plugin plugin)
             var label = r.IsMarketable ? $"{r.Name}  (#{r.Id})" : $"{r.Name}  (#{r.Id}, not marketable)";
             using (ImRaii.Disabled(!r.IsMarketable))
             {
+                Widgets.ItemIcon(plugin, r.Id);
                 if (ImGui.Selectable(label))
                 {
                     plugin.AddItem(r.Id, false, characterScope, "Manual search");
@@ -111,31 +113,30 @@ public sealed class SellListTab(Plugin plugin)
     {
         if (list.Count == 0)
         {
-            ImGui.TextDisabled("No items yet. Search above or hover an item and use the add hotkey.");
+            Theme.Empty(FontAwesomeIcon.Tags, characterScope ? "Nothing on this character's list yet" : "Nothing to sell yet",
+                "Search above, or right-click an item in your bags and choose \"AutoTataru: Add to sell list\".");
             return;
         }
 
-        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.Resizable |
-                                      ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.Sortable;
-        using var table = ImRaii.Table("##sellList", 11, flags);
+        using var table = Widgets.ListTable("##sellRows", 11, 960);
         if (!table.Success) return;
 
-        ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("On", ImGuiTableColumnFlags.WidthFixed, 28);
+        ImGui.TableSetupScrollFreeze(2, 1);
+        ImGui.TableSetupColumn("On", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(30));
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("Q", ImGuiTableColumnFlags.WidthFixed, 32);
-        ImGui.TableSetupColumn("Prio", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.DefaultSort, 36);
-        ImGui.TableSetupColumn("Listings", ImGuiTableColumnFlags.WidthFixed, 56);
-        ImGui.TableSetupColumn("Stack", ImGuiTableColumnFlags.WidthFixed, 44);
-        ImGui.TableSetupColumn("Reserve", ImGuiTableColumnFlags.WidthFixed, 54);
-        ImGui.TableSetupColumn("Min", ImGuiTableColumnFlags.WidthFixed, 70);
-        ImGui.TableSetupColumn("Max", ImGuiTableColumnFlags.WidthFixed, 70);
-        ImGui.TableSetupColumn("Strategy", ImGuiTableColumnFlags.WidthFixed, 90);
-        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("Q", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(36));
+        ImGui.TableSetupColumn("Prio", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.DefaultSort, Widgets.Px(48));
+        ImGui.TableSetupColumn("Listings", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(64));
+        ImGui.TableSetupColumn("Stack", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(52));
+        ImGui.TableSetupColumn("Reserve", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(64));
+        ImGui.TableSetupColumn("Min", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(92));
+        ImGui.TableSetupColumn("Max", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(78));
+        ImGui.TableSetupColumn("Strategy", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(100));
+        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(118));
         ImGui.TableHeadersRow();
 
         var rows = list.Where(i => filter.Length == 0 ||
-            $"{i.ItemName} {i.ItemId} {Widgets.QualityShort(i.Quality)} {Widgets.StrategyName(i.Strategy)} {i.SkipReason() ?? "Ready"}"
+            $"{i.ItemName} {i.ItemId} {Widgets.QualityShort(i.Quality)} {Widgets.StrategyName(i.Strategy)} {i.SkipReason(Automatic) ?? "Ready"}"
                 .Contains(filter, StringComparison.OrdinalIgnoreCase))
             .OrderBy(i => i.Priority).ThenBy(i => i.ItemName, StringComparer.OrdinalIgnoreCase).ToList();
         var sort = ImGui.TableGetSortSpecs();
@@ -163,43 +164,91 @@ public sealed class SellListTab(Plugin plugin)
             }
 
             ImGui.TableNextColumn();
-            if (ImGui.Selectable(item.ItemName.Length > 0 ? item.ItemName : $"#{item.ItemId}", selectedId == item.Id))
+            using var quiet = ImRaii.PushColor(ImGuiCol.Text, Theme.Muted, !item.Enabled);
+            if (Widgets.ItemRow(plugin, item.ItemId, item.Quality == ItemQuality.HqOnly, item.ItemName, selectedId == item.Id))
                 selectedId = selectedId == item.Id ? null : item.Id;
 
             ImGui.TableNextColumn(); ImGui.Text(Widgets.QualityShort(item.Quality));
-            ImGui.TableNextColumn(); ImGui.Text(item.Priority.ToString());
-            ImGui.TableNextColumn(); ImGui.Text(item.MaxListings.ToString());
-            ImGui.TableNextColumn(); ImGui.Text(item.ListingStackSize.ToString());
-            ImGui.TableNextColumn(); ImGui.Text(item.Reserve.ToString());
-            ImGui.TableNextColumn(); ImGui.Text(item.MinPrice?.ToString("N0") ?? "—");
-            ImGui.TableNextColumn(); ImGui.Text(item.MaxPrice?.ToString("N0") ?? "—");
+            ImGui.TableNextColumn(); Widgets.Number(item.Priority.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.Number(item.MaxListings.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.Number(item.ListingStackSize.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.Number(item.Reserve.ToString("N0"));
+            ImGui.TableNextColumn(); MinCell(item);
+            ImGui.TableNextColumn(); Widgets.Number(item.MaxPrice?.ToString("N0") ?? "—");
             ImGui.TableNextColumn(); ImGui.Text(Widgets.StrategyName(item.Strategy));
             ImGui.TableNextColumn();
-            var skip = item.SkipReason();
-            if (skip == null) ImGui.Text("Ready");
-            else
-            {
-                ImGui.TextDisabled(skip.Length > 40 ? skip[..40] + "…" : skip);
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip(skip);
-            }
+            var skip = item.SkipReason(Automatic);
+            var (label, tone) = StatusPill(skip);
+            Theme.Pill(label, tone);
+            if (skip != null) Tip(skip);
         }
     }
 
-    private static object? SortValue(SellItem item, int column) => column switch
+    /// <summary>The Status column's pill, like the Buy List's: a short label coloured by meaning, the full reason on hover.</summary>
+    private static (string Label, Tone Tone) StatusPill(string? skip) => skip switch
+    {
+        null => ("Ready", Tone.Success),
+        "Disabled." => ("Off", Tone.Neutral),
+        _ when skip.StartsWith("No min price", StringComparison.Ordinal) => ("Needs a price", Tone.Warning),
+        _ when skip.StartsWith("Invalid settings", StringComparison.Ordinal) => ("Check settings", Tone.Danger),
+        _ => ("Skipped", Tone.Danger),
+    };
+
+    /// <summary>
+    /// The typed minimum, or what the automatic one last came to (D-122). An Any entry prices each quality by itself:
+    /// the NQ floor is shown when there is one, otherwise the HQ floor.
+    /// </summary>
+    private void MinCell(SellItem item)
+    {
+        if (item.MinPrice is { } typed) { Widgets.Number(typed.ToString("N0")); return; }
+        if (!Automatic) { Widgets.Number("—"); return; }
+        var last = item.Quality == ItemQuality.HqOnly ? plugin.AutoFloors.Get(item.ItemId, true)
+            : plugin.AutoFloors.Get(item.ItemId, false) ??
+              (item.Quality == ItemQuality.Any ? plugin.AutoFloors.Get(item.ItemId, true) : null);
+        switch (last)
+        {
+            case null:
+                Widgets.Right("Auto"); ImGui.TextDisabled("Auto");
+                Tip("Automatic minimum price: worked out from recent sales each time a sell run compares this item. " +
+                    "Type a minimum price to fix it yourself.");
+                break;
+            case { Floor: { } floor }:
+                Widgets.Number($"Auto {floor:N0}");
+                Tip($"Automatic minimum price from the last comparison, {Ago(last.At)} ({last.Reason}). " +
+                    "Every run works it out again. Type a minimum price to fix it yourself.");
+                break;
+            default:
+                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning)) Widgets.Number("Auto: none");
+                Tip($"{last.Reason}\nFrom the last comparison, {Ago(last.At)}.");
+                break;
+        }
+    }
+
+    private static string Ago(DateTimeOffset at)
+    {
+        var age = DateTimeOffset.UtcNow - at;
+        return age.TotalMinutes < 1 ? "just now" : age.TotalHours < 1 ? $"{age.TotalMinutes:N0} min ago"
+            : $"{age.TotalHours:N0} h ago";
+    }
+
+    private static void Tip(string text) { if (ImGui.IsItemHovered()) ImGui.SetTooltip(text); }
+
+    private object? SortValue(SellItem item, int column) => column switch
     {
         0 => item.Enabled, 1 => item.ItemName, 2 => Widgets.QualityShort(item.Quality),
         3 => item.Priority, 4 => item.MaxListings, 5 => item.ListingStackSize, 6 => item.Reserve,
         7 => item.MinPrice, 8 => item.MaxPrice, 9 => Widgets.StrategyName(item.Strategy),
-        10 => item.SkipReason() ?? "Ready", _ => item.Priority,
+        10 => item.SkipReason(Automatic) ?? "Ready", _ => item.Priority,
     };
 
     private void DrawEditor(List<SellItem> list, SellItem item)
     {
-        ImGui.Text($"Editing: {item.ItemName} (#{item.ItemId})");
+        Widgets.ItemIcon(plugin, item.ItemId, item.Quality == ItemQuality.HqOnly);
+        ImGui.TextUnformatted(item.ItemName);
         ImGui.SameLine();
-        if (ImGui.SmallButton("Close")) selectedId = null;
-        ImGui.SameLine();
-        if (Theme.DangerSmallButton("Remove"))
+        ImGui.TextDisabled($"#{item.ItemId}");
+        if (Widgets.EditorButtons("Remove", out var remove)) selectedId = null;
+        if (remove)
         {
             list.Remove(item);
             plugin.Decisions.Record("RemoveItem", "Removed", "Removed from sell list by user.", item.ItemName);
@@ -209,9 +258,9 @@ public sealed class SellListTab(Plugin plugin)
         }
 
         var changed = false;
-        const float w = 140;
+        var w = Widgets.Px(140);
 
-        using (var t = ImRaii.Table("##editor", 3, ImGuiTableFlags.SizingStretchProp))
+        using (var t = ImRaii.Table("##editor", Widgets.EditorColumns, ImGuiTableFlags.SizingStretchProp))
         {
             if (!t.Success) return;
 
@@ -235,7 +284,8 @@ public sealed class SellListTab(Plugin plugin)
 
             ImGui.TableNextColumn();
             ImGui.SetNextItemWidth(w);
-            changed |= Widgets.OptionalGil("Min price (0 = unset)", item.MinPrice, v => item.MinPrice = v);
+            changed |= Widgets.OptionalGil(Automatic ? "Min price (0 = automatic)###minPrice" : "Min price (0 = unset)###minPrice",
+                item.MinPrice, v => item.MinPrice = v);
             ImGui.SetNextItemWidth(w);
             changed |= Widgets.OptionalGil("Max price (0 = none)", item.MaxPrice, v => item.MaxPrice = v);
             ImGui.SetNextItemWidth(w);
@@ -257,9 +307,12 @@ public sealed class SellListTab(Plugin plugin)
         }
 
         foreach (var error in item.Validate())
-            ImGui.TextWrapped($"! {error}");
-        if (item.MinPrice == null)
-            ImGui.TextWrapped("This item has no min price, so it will be skipped (and logged) until you set one.");
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Danger)) ImGui.TextWrapped(error);
+        if (item.MinPrice != null) { if (changed) plugin.MarkDirty(); return; }
+        using (ImRaii.PushColor(ImGuiCol.Text, Automatic ? Theme.Muted : Theme.Warning))
+            ImGui.TextWrapped(Automatic
+                ? "No minimum typed: each run works one out from recent sales. Type one here to fix it yourself."
+                : "This item has no min price, so it will be skipped (and logged) until you set one.");
 
         if (changed) plugin.MarkDirty();
     }

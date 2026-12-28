@@ -18,6 +18,18 @@ public class SettingsTests
     }
 
     [Fact]
+    public void AutomaticMinimum_IsOnByDefault_AndForSettingsSavedBeforeIt()
+    {
+        // D-122 (user decision): on for every install, so a file saved before the setting existed loads with it on.
+        Assert.True(new SellingSettings().AutomaticMinPrice);
+        var old = System.Text.Json.JsonSerializer.Deserialize<SellingSettings>("""{"SellingEnabled":true,"MinFreeSlots":2}""")!;
+        Assert.True(old.SellingEnabled);
+        Assert.True(old.AutomaticMinPrice);
+        var off = System.Text.Json.JsonSerializer.Deserialize<SellingSettings>("""{"AutomaticMinPrice":false}""")!;
+        Assert.False(off.AutomaticMinPrice);
+    }
+
+    [Fact]
     public void GlobalDefaultAsDefaultStrategy_IsError()
     {
         var s = new SellingSettings { DefaultStrategy = PricingStrategy.GlobalDefault };

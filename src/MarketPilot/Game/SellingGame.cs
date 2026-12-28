@@ -100,12 +100,50 @@ public sealed unsafe class SellingGame(Plugin plugin)
             {
                 var item = container->GetInventorySlot(slot);
                 if (item == null || item->GetBaseItemId() == 0 || item->GetQuantity() == 0) continue;
-                if ((item->GetFlags() & (InventoryItem.ItemFlags.Collectable | InventoryItem.ItemFlags.CompanyCrestApplied)) != 0 ||
-                    item->GetSpiritbondOrCollectability() != 0 || plugin.Items.Get(item->GetBaseItemId()) is not { IsMarketable: true }) continue;
+                if (Blocked(item) != null || plugin.Items.Get(item->GetBaseItemId()) is not { IsMarketable: true }) continue;
                 stock.Add(new((int)type, slot, item->GetBaseItemId(), (item->GetFlags() & InventoryItem.ItemFlags.HighQuality) != 0, checked((int)item->GetQuantity())));
             }
         }
         return new(retainer->RetainerId, retainer->NameString, stock.ToArray(), current.ToArray(), all.ToArray(), names);
+    }
+
+    /// <summary>Why this piece cannot be listed, or null when it can.</summary>
+    private static PassReason? Blocked(InventoryItem* item)
+    {
+        var flags = item->GetFlags();
+        if ((flags & InventoryItem.ItemFlags.Collectable) != 0) return PassReason.Collectable; // its number is not spiritbond
+        if (item->GetSpiritbondOrCollectability() != 0) return PassReason.Worn;
+        // A melded piece would go out at the plain item's price and take its materia with it (D-130).
+        if (item->GetMateriaCount() > 0) return PassReason.Materia;
+        return (flags & InventoryItem.ItemFlags.CompanyCrestApplied) != 0 ? PassReason.Crest : null;
+    }
+
+    /// <summary>
+    /// Held pieces that a run passes over, with the reason (D-135): in the main bags but not fit to list, worn right now, or
+    /// in the Armoury Chest. For the log only, so a container that is not loaded is left out instead of stopping the run.
+    /// </summary>
+    public IReadOnlyList<(uint ItemId, bool Hq, PassReason Reason)> PassedOverPieces()
+    {
+        var found = new List<(uint, bool, PassReason)>();
+        var inventory = InventoryManager.Instance();
+        if (inventory == null) return found;
+        void Look(InventoryType type, PassReason? always)
+        {
+            var container = inventory->GetInventoryContainer(type);
+            if (container == null || !container->IsLoaded) return;
+            for (var slot = 0; slot < container->Size; slot++)
+            {
+                var item = container->GetInventorySlot(slot);
+                if (item == null || item->GetBaseItemId() == 0 || item->GetQuantity() == 0) continue;
+                if ((always ?? Blocked(item)) is { } reason)
+                    found.Add((item->GetBaseItemId(), (item->GetFlags() & InventoryItem.ItemFlags.HighQuality) != 0, reason));
+            }
+        }
+        foreach (var type in new[] { InventoryType.Inventory1, InventoryType.Inventory2, InventoryType.Inventory3, InventoryType.Inventory4 })
+            Look(type, null);
+        Look(InventoryType.EquippedItems, PassReason.Wearing);
+        foreach (var type in BuyingGame.Armoury) Look(type, PassReason.ArmouryChest);
+        return found;
     }
 
     // 19:09 live log: InventoryManager.MoveToRetainerMarket only moved the item client-side; MarketItemCount stayed 0

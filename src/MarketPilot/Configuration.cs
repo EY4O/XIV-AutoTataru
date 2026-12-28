@@ -11,9 +11,11 @@ public sealed class Configuration : IPluginConfiguration
 {
     /// <summary>
     /// 2 added Buy List groups (D-086); older files load with every entry ungrouped. 3 added automatic limits (D-094);
-    /// older entries load as Manual.
+    /// older entries load as Manual. 4 added the automatic minimum price (D-122): no data changes, only a one-time
+    /// notice of how many Sell List entries it now prices. 5 added currency-shop entries (D-125): no data changes; an
+    /// entry saved before it has no source and loads as a market-board entry.
     /// </summary>
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 5;
 
     public int Version { get; set; } = CurrentVersion;
 
@@ -69,6 +71,12 @@ public sealed class Configuration : IPluginConfiguration
     /// guard: it only decides what the Sale History tab keeps.
     /// </summary>
     public int SaleHistoryDays { get; set; }
+
+    /// <summary>
+    /// Enabled Sell List entries that had no minimum price when the automatic minimum arrived (D-122). Above 0 until
+    /// the player has been told once in chat. Outside Settings: telling them never trips a run's guard.
+    /// </summary>
+    public int AutomaticMinimumNotice { get; set; }
 
     /// <summary>"character:item:NQ|HQ" already auto-added once (D-045); never offered again, even if you delete it.</summary>
     public HashSet<string> OfferedDiscoveries { get; set; } = [];

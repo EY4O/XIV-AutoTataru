@@ -46,6 +46,17 @@ public class SellItemTests
     }
 
     [Fact]
+    public void MissingFloor_IsNotSkippedWhereTheAutomaticMinimumApplies()
+    {
+        // D-122: with the automatic minimum on, the run works the floor out, so an empty one no longer blocks.
+        var item = Valid();
+        item.MinPrice = null;
+        Assert.Null(item.SkipReason(automaticMinimum: true));
+        item.Enabled = false;
+        Assert.Equal("Disabled.", item.SkipReason(automaticMinimum: true));
+    }
+
+    [Fact]
     public void Disabled_IsSkipped()
     {
         var item = Valid();

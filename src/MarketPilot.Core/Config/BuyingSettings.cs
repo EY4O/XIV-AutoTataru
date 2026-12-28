@@ -13,9 +13,28 @@ public enum LimitMode
     Auto,
 }
 
+/// <summary>Where a Buy List entry is bought (M20, D-125).</summary>
+public enum BuySource
+{
+    /// <summary>The market board, for gil. Every entry saved before M20 loads as this.</summary>
+    Market,
+
+    /// <summary>An NPC's currency shop: tomestones, scrips, seals, tokens. Market scans and market runs leave it alone.</summary>
+    CurrencyShop,
+}
+
 public sealed class BuyItem
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+
+    public BuySource Source { get; set; }
+
+    /// <summary>
+    /// For a currency-shop entry, the exchange the player chose: the SpecialShop row and the position inside it. An item
+    /// can be had from several shops for different currencies, so the choice is the player's and is never guessed.
+    /// </summary>
+    public uint ShopId { get; set; }
+    public int ShopEntry { get; set; }
     public uint ItemId { get; set; }
     public string Name { get; set; } = "";
     public bool Hq { get; set; }
@@ -73,9 +92,12 @@ public sealed class BuyItem
     public string? SkipReason()
     {
         if (!Enabled) return "Disabled.";
-        if (Quantity is < 1 or > 9999) return (KeepInStock ? "Stock level" : "Quantity") + " must be between 1 and 9,999.";
+        if (Quantity is < 1 or > MaxQuantity) return (KeepInStock ? "Stock level" : "Quantity") + " must be between 1 and 9,999.";
         return null;
     }
+
+    /// <summary>The most units one entry, or several entries for one item together, may ask for.</summary>
+    public const int MaxQuantity = 9999;
 }
 
 /// <summary>A named set of Buy List entries that is switched on, off or removed as one (D-086).</summary>
@@ -93,7 +115,24 @@ public sealed class BuyGroup
 public sealed class BuyingSettings
 {
     public bool Enabled { get; set; }
+
+    /// <summary>
+    /// The saved run budget. "Buy here" runs on it and refuses at 0. For a Shop run it is only an upper limit on the
+    /// figure the player approves, and 0 means no saved limit: the approval alone caps that run (M18e, D-123).
+    /// </summary>
     public uint MaxSpendPerRun { get; set; }
+
+    /// <summary>
+    /// What Shop adds to the estimated cost of the list when it proposes a run budget, because the live board differs
+    /// from Universalis data (user decision 2026-11-28, D-123). The player sees and approves the whole figure.
+    /// </summary>
+    public int BudgetHeadroomPercent { get; set; } = 20;
+
+    /// <summary>
+    /// Limit a route to the worlds in <see cref="Worlds"/> (none ticked allows the whole data centre). The name
+    /// predates M18e, when it also switched on a run that visited every ticked world in order; that run is gone
+    /// (D-123), and the name is kept so saved values carry over.
+    /// </summary>
     public bool CrossWorld { get; set; }
 
     /// <summary>Gil a world must save across all entries before a planned route will travel there (D-075).</summary>

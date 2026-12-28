@@ -40,6 +40,9 @@ public sealed class VendorCatalog(Plugin plugin)
     }
 
     public IReadOnlyList<VendorOffer> OffersFor(uint itemId) => Index.For(itemId, Learned());
+
+    /// <summary>Positions seen in game, by NPC. Currency-shop NPCs are watched and kept here too (M20a, D-125).</summary>
+    public IReadOnlyDictionary<uint, IReadOnlyList<VendorPlace>> LearnedPlaces => Learned();
     public bool LocationUnknown(uint itemId) => Index.LocationUnknown(itemId, Learned());
 
     private IReadOnlyDictionary<uint, IReadOnlyList<VendorPlace>> Learned()
@@ -66,7 +69,10 @@ public sealed class VendorCatalog(Plugin plugin)
         var territory = Plugin.ClientState.TerritoryType;
         if (territory == 0) return;
         var spots = plugin.Configuration.VendorSpots;
-        foreach (var npc in Plugin.ObjectTable.Where(o => o.ObjectKind == ObjectKind.EventNpc && built.Result.Index.Npcs.Contains(o.BaseId)))
+        // Currency-shop NPCs too, once their sheets have been read (M20a, D-125): the Level sheet places only some of them.
+        var currencyNpcs = plugin.CurrencyShops.NpcIdsIfBuilt;
+        foreach (var npc in Plugin.ObjectTable.Where(o => o.ObjectKind == ObjectKind.EventNpc &&
+                     (built.Result.Index.Npcs.Contains(o.BaseId) || currencyNpcs.Contains(o.BaseId))))
         {
             var key = $"{npc.BaseId}:{territory}";
             if (spots.TryGetValue(key, out var known) &&

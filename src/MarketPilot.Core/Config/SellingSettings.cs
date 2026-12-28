@@ -10,6 +10,21 @@ public sealed class Hotkey
 
     public bool IsBound => KeyCode != 0;
 
+    /// <summary>The same key with exactly the same modifiers.</summary>
+    public bool Pressed(bool key, bool ctrl, bool shift, bool alt) =>
+        IsBound && key && ctrl == Ctrl && shift == Shift && alt == Alt;
+
+    /// <summary>
+    /// For the emergency stop: the key and its modifiers are down, and any other modifier held as well does not matter
+    /// (D-130). In a hurry a player may still be holding Shift, and the stop must work then too. The one exception is
+    /// another binding on the same key that matches exactly, such as Ctrl+F12 beside a stop on F12: that press is its own.
+    /// </summary>
+    public bool PressedLoosely(bool key, bool ctrl, bool shift, bool alt, Hotkey? other = null)
+    {
+        if (!IsBound || !key || Ctrl && !ctrl || Shift && !shift || Alt && !alt) return false;
+        return Pressed(key, ctrl, shift, alt) || other == null || other.KeyCode != KeyCode || !other.Pressed(key, ctrl, shift, alt);
+    }
+
     public Hotkey Clone() => new() { KeyCode = KeyCode, Ctrl = Ctrl, Shift = Shift, Alt = Alt };
 }
 
@@ -51,6 +66,13 @@ public sealed class SellingSettings
     /// (19:23: a lone 499,999 ask produced 499,998 against a 98,687 reference). 100 = at most 2× reference.
     /// </summary>
     public int MaxAboveReferencePercent { get; set; } = 100;
+
+    /// <summary>
+    /// On (default): an entry with no typed minimum price sells on a floor worked out in each run from recent sales and
+    /// the NPC sell price (M18c, D-122). Off: such an entry is skipped and logged, as it was before. A typed minimum
+    /// is always a fixed floor, whatever this says.
+    /// </summary>
+    public bool AutomaticMinPrice { get; set; } = true;
 
     /// <summary>Skip a retainer unless it has at least this many free market slots.</summary>
     public int MinFreeSlots { get; set; }

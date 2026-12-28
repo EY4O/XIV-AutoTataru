@@ -52,6 +52,16 @@ public static class AutoLimits
     public static uint Budget(uint ceiling, int wanted) =>
         (uint)Math.Min(decimal.Ceiling(ceiling * (decimal)Math.Max(wanted, 1) * (1 + Tax)), uint.MaxValue);
 
+    /// <summary>Requests that failed one after another before the rest are given up: Universalis is down, not one item.</summary>
+    public const int GiveUpAfterFailures = 3;
+
+    /// <summary>
+    /// How long working out limits for this many entries may take (D-130). Universalis is asked at most once a second, so
+    /// a fixed three minutes stopped a long list halfway. Six seconds each covers slow answers and a retry.
+    /// </summary>
+    public static TimeSpan FetchDeadline(int entries) =>
+        TimeSpan.FromSeconds(Math.Clamp(60 + 6L * Math.Max(0, entries), 180, 3600));
+
     /// <summary>A worked-out value, capped by what the user typed, if anything (0 means nothing typed).</summary>
     public static uint Capped(uint worked, uint typed) => typed > 0 ? Math.Min(worked, typed) : worked;
 }

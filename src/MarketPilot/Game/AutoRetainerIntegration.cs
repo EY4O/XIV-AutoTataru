@@ -48,7 +48,7 @@ public sealed class AutoRetainerIntegration : IDisposable
         Plugin.PluginInterface.GetIpcSubscriber<object>("AutoRetainer.PluginState.AbortAllTasks").HasAction &&
         Plugin.PluginInterface.GetIpcSubscriber<bool>("AutoRetainer.PluginState.IsBusy").HasFunction;
     private bool Enabled => plugin.Settings.Selling.AfterAutoRetainer && plugin.Settings.Selling.SellingEnabled && !plugin.Halt.IsHalted;
-    private bool OtherRun => plugin.Selling.Running || plugin.RetainerRuns.Running || plugin.Buying.Running || plugin.Buying.CleanupPending ||
+    private bool OtherRun => plugin.Selling.Running || plugin.RetainerRuns.Running || plugin.Buying.Running || plugin.CurrencyRuns.Running || plugin.Buying.CleanupPending ||
         plugin.AutoRetainerRetainers.Pending;
 
     private void SetStatus(string value)

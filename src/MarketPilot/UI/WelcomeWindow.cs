@@ -264,8 +264,8 @@ public sealed class WelcomeWindow : ThemedWindow
         ImGuiHelpers.ScaledDummy(2);
         companions.DrawTable(onlyUseful: true);
         ImGuiHelpers.ScaledDummy(2);
-        Paragraph("You can install plugins from /xlplugins. If a helper isn't listed there, its own page explains how " +
-                  "to add it. Settings > Plugins shows a few more that pair nicely with me.");
+        Paragraph("Missing one? Press Get it and I'll open the right windows; you make the final click. " +
+                  "Settings > Plugins shows a few more that pair nicely with me.");
         Why("AutoRetainer lets me sell while it does its rounds. Lifestream takes us to other worlds, and vnavmesh " +
             "walks us to the market board when we arrive. Without them I simply stay on your world.");
     }
@@ -273,9 +273,9 @@ public sealed class WelcomeWindow : ThemedWindow
     private void StepSelling()
     {
         Paragraph("When you visit a retainer, I check the live market for every item on your Sell List. I price just " +
-                  "below the cheapest competitor (that's the undercut), but never below your floor, the lowest " +
-                  "price you'll accept.");
-        Example("Say the cheapest Caramel Popcorn is 2,999 gil and your floor is 2,800. I'd list at 2,998. If " +
+                  "below the cheapest competitor (that's the undercut), but never below the floor, the lowest " +
+                  "price I'll list at. I work the floor out myself from recent sales, unless you type your own.");
+        Example("Say the cheapest Caramel Popcorn is 2,999 gil and the floor is 2,800. I'd list at 2,998. If " +
                 "someone drops to 2,750, I stay at 2,800 rather than follow them down.");
 
         // Short and scannable (user layout 2026-09-24): three ways to add, the hotkey with its three steps, then the switch.
@@ -290,7 +290,7 @@ public sealed class WelcomeWindow : ThemedWindow
                 h => plugin.Settings.Selling.AddHoveredItemHotkey = h));
         Numbered(1, "Assign", "click Set and choose an unused key combo (Esc to cancel).");
         Numbered(2, "Add", "hover over an item in your inventory or a retainer's, then press the hotkey.");
-        Numbered(3, "Review", "check the suggested floor price in your Sell List before selling.");
+        Numbered(3, "Review", "optional: type your own Min price in the Sell List for anything with a price you won't go below.");
         ImGuiHelpers.ScaledDummy(2);
 
         // Worded as an acknowledgement: this is where the player agrees to how selling works (user request 2026-09-24).
@@ -345,11 +345,11 @@ public sealed class WelcomeWindow : ThemedWindow
                   "every world of your data centre and plan a route. At each market board I still read the live listings and buy " +
                   "the cheapest that fit.");
         Setting("Let me buy", "The master switch for buying.", () => ToggleWithMark("##welcomeBuying", b.Enabled, v => b.Enabled = v));
-        Setting("Most I may spend in one run", "Tax included. This is the one number that always caps me.",
+        Setting("Most I may spend in one run", "Tax included. Your saved limit: no run budget goes above it.",
             () => Widgets.OptionalGil("##welcomeBudget", b.MaxSpendPerRun, v => b.MaxSpendPerRun = v ?? 0));
         if (b.Enabled && b.MaxSpendPerRun == 0)
-            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
-                ImGui.TextWrapped("I won't buy anything until this is more than 0.");
+            Note("At 0 there is no saved limit: when you press Shop I propose a budget, and you approve it for that " +
+                 "one run. Buy here needs a saved limit.");
         ImGuiHelpers.ScaledDummy(2);
         Bullet("Sensible limits", $"Unless you set your own, I won't pay more than the recent median price plus " +
                $"{b.ImportMarginPercent}%, and never more than an NPC sells it for.");
@@ -365,8 +365,8 @@ public sealed class WelcomeWindow : ThemedWindow
     }
 
     /// <summary>
-    /// What world travel needs, and the two ways to start it (user request 2026-09-24, D-118). Added after a live route
-    /// stopped on arrival with world visits off (D-117): the player should know both switches exist before a first trip.
+    /// What world travel needs, and how a trip starts (user request 2026-09-24, D-118). Since M18e a trip starts one way,
+    /// from Shop and its approval; the ticks only limit where a route may go (D-123).
     /// </summary>
     private void StepTravel()
     {
@@ -379,16 +379,14 @@ public sealed class WelcomeWindow : ThemedWindow
         var boards = plugin.Configuration.BoardSpots.Keys.Select(ZoneName).ToArray();
         Check("A market board I know", boards.Length > 0, string.Join(", ", boards), "none yet");
         if (boards.Length == 0)
-            Note("Open any city's market board and press Buy here on the Buy List once. I'll remember where it stands, " +
-                 "and walk to the same board when a world visit lands in that city.");
+            Note("Open any city's market board once. I'll remember where it stands, and walk to the same board when " +
+                 "a world visit lands in that city.");
 
-        Subheading("Two ways to travel");
-        Numbered(1, "Scan prices (recommended)", "on the Buy List, I compare every world and suggest a route. Nothing " +
-                 "moves until you press Approve route and run.");
-        Numbered(2, "Ticked worlds", "turn on Visit selected worlds, tick worlds in Settings > Buying, and Buy on " +
-                 "ticked worlds visits each in turn, whatever the prices.");
+        Subheading("How a trip starts");
+        Numbered(1, "Shop", "on the Buy List, I compare every world, suggest a route and propose a run budget.");
+        Numbered(2, "Approve and run", "change the budget if you like, then approve. Nothing moves until you do.");
         ImGuiHelpers.ScaledDummy(2);
-        Setting("Visit selected worlds", "Way 2. Leave it off to travel only on routes you approve.",
+        Setting("Only visit ticked worlds", "Leave it off and a route may use any world of your data centre.",
             () => ToggleWithMark("##welcomeCrossWorld", b.CrossWorld, v => b.CrossWorld = v));
         if (b.CrossWorld) WorldTicks(b);
         Setting("Return home when complete", "After any run that travelled, I take you back to your home world.",
@@ -396,7 +394,7 @@ public sealed class WelcomeWindow : ThemedWindow
         Note("Visiting another data centre? Then I buy only on the world you're on until you're home.");
         Why($"World visits are free, and I only travel to a world that saves at least {b.MinWorldSavingGil:N0} gil " +
             "(Settings > Buying). If a visit lands where I know no board, I teleport to a city whose board I know, " +
-            "at the usual fee. Your run budget still caps every trip.");
+            "at the usual fee. The run budget you approve still caps every trip.");
     }
 
     /// <summary>
@@ -510,8 +508,9 @@ public sealed class WelcomeWindow : ThemedWindow
         ImGuiHelpers.ScaledDummy(2);
         Summary("Selling", s.SellingEnabled ? "on" : "off");
         Summary("Pricing style", PricingPresets.Detect(s).ToString());
-        Summary("Buying", b.Enabled ? $"on, up to {b.MaxSpendPerRun:N0} gil per run" : "off");
-        Summary("Travel", (b.CrossWorld ? "routes you approve, and ticked worlds" : "routes you approve") +
+        Summary("Buying", !b.Enabled ? "off" : b.MaxSpendPerRun > 0
+            ? $"on, saved limit {b.MaxSpendPerRun:N0} gil per run" : "on, you approve a budget for each run");
+        Summary("Travel", (b.CrossWorld ? "routes you approve, on ticked worlds only" : "routes you approve") +
                           (b.ReturnHome ? ", then home" : ""));
         Summary("Runs", s.DuringAutoRetainerRetainers ? "during AutoRetainer" : s.LoopMode ? "Sales Loop" : "started by you");
         Summary("Emergency stop hotkey", InputWatcher.Describe(s.EmergencyStopHotkey));
@@ -534,7 +533,7 @@ public sealed class WelcomeWindow : ThemedWindow
             () => ToggleWithMark("##quickSelling", s.SellingEnabled, v => s.SellingEnabled = v));
         Setting("Let me buy", "Run your Buy List at a market board.",
             () => ToggleWithMark("##quickBuying", b.Enabled, v => b.Enabled = v));
-        Setting("Most I may spend in one run", "Tax included; it always caps me.",
+        Setting("Most I may spend in one run", "Tax included. At 0, I ask you to approve a budget for each run.",
             () => Widgets.OptionalGil("##quickBudget", b.MaxSpendPerRun, v => b.MaxSpendPerRun = v ?? 0));
         Setting("Emergency stop hotkey", "Halts me from anywhere; /taru stop always works too.",
             () => Hotkey("Emergency stop", s.EmergencyStopHotkey, h => s.EmergencyStopHotkey = h));
@@ -556,12 +555,14 @@ public sealed class WelcomeWindow : ThemedWindow
 
     internal static readonly (string, string)[] Glossary =
     [
-        ("Floor (minimum price)", "The lowest price you'll accept for an item. I never list below it, whatever the competition does."),
+        ("Floor (minimum price)", "The lowest price I'll list an item at, whatever the competition does. Type your own, or leave it " +
+            "empty and I work it out each run: 20% under what the item has been selling for, and never less than an NPC would pay you."),
         ("Undercut", "How far below the cheapest competitor I price: 1 gil unless you choose otherwise."),
         ("Reprice threshold", "How far off a listing's price must be before I move it. Small wobbles aren't worth a trip to the price window."),
         ("Minutes between reprices", "How long a listing I've priced is left alone before I'll move it again."),
         ("Listing cap", "The most listings of one item I'll keep up across all your retainers at once."),
-        ("Run budget", "The most I'll spend in one buy run, tax included. It always caps me; the only exception is the final stack below."),
+        ("Run budget", "The most I'll spend in one buy run, tax included: the figure you approve after Shop, or your saved limit for " +
+            "Buy here. It always caps me; the only exception is the final stack below."),
         ("Final stack over budget", "If one last stack would complete an order, I may go past the run budget for it, once per run, and tell you in chat."),
         ("Automatic limits", "For items without your own limits: at most the recent median price plus a margin, never above an NPC's price, with a budget for what's still wanted."),
         ("Ceiling", "The most I'll pay per unit for an item."),

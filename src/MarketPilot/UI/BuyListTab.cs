@@ -3,12 +3,13 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Colors;
-using Dalamud.Interface.Utility;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using MarketPilot.Core.Config;
 using MarketPilot.Core.Import;
+using MarketPilot.Core.Shops;
 using MarketPilot.Core.Tasks;
+using MarketPilot.Core.Vendors;
 using MarketPilot.Game;
 
 namespace MarketPilot.UI;
@@ -25,6 +26,7 @@ public sealed class BuyListTab(Plugin plugin)
     private Guid? addTarget;
     private string newGroup = string.Empty;
     private bool confirmRemove;
+    private readonly Widgets.Reveal reveal = new();
     private readonly HashSet<Guid> collapsed = [];
 
     /// <summary>Each entry's merged purchase this frame, keyed by entry id (D-086).</summary>
@@ -39,41 +41,33 @@ public sealed class BuyListTab(Plugin plugin)
 
         DrawRunControls(settings);
         DrawAddRow(settings);
-        ImGui.Separator();
-        ImGui.SetNextItemWidth(340);
+        ImGui.SetNextItemWidth(Widgets.Px(340));
         ImGui.InputTextWithHint("##buyFilter", "Filter list: name, item ID, quality, group or status", ref filter, 128);
         ImGui.SameLine();
         DrawNewGroup(settings);
 
-        // Size the editor from the font so its last line ("Whole stacks only…") is never cut off, and give the
-        // warning its two extra lines when one is showing.
+        // The list takes what the editor leaves, and never less than a few rows (D-132): with a route, a currency
+        // approval and an editor all open it used to shrink to nothing.
         var selectedItem = settings.Items.FirstOrDefault(i => i.Id == selectedId);
         var selectedGroup = selectedItem == null ? settings.Groups.FirstOrDefault(g => g.Id == selectedGroupId) : null;
-        var editorHeight = selectedItem != null
-            ? ImGui.GetFrameHeightWithSpacing() * 5 + ImGui.GetTextLineHeightWithSpacing() *
-              (selectedItem.Enabled && (selectedItem.Unlimited || Status(settings, selectedItem) != null) ? 6 : 3)
-            : selectedGroup != null ? ImGui.GetFrameHeightWithSpacing() * 4 + ImGui.GetTextLineHeightWithSpacing() * 2
-            : 0f;
-        using (var child = ImRaii.Child("##buyTable", new Vector2(0, -editorHeight - 4)))
+        var editor = selectedItem is { Source: BuySource.CurrencyShop } ? "##buyCurrencyCard"
+            : selectedItem != null ? "##buyEditorCard" : selectedGroup != null ? "##buyGroupCard" : null;
+        using (var child = ImRaii.Child("##buyTable", new Vector2(0, Widgets.HeightAbove(editor))))
         {
             if (child.Success) DrawTable(settings);
         }
-
-        if (selectedItem != null)
-        {
-            ImGui.Separator();
-            DrawEditor(settings, selectedItem);
-        }
-        else if (selectedGroup != null)
-        {
-            ImGui.Separator();
-            DrawGroupEditor(settings, selectedGroup);
-        }
+        if (editor != null)
+            using (Theme.Card(editor, Tone.Accent))
+            {
+                if (selectedItem != null) DrawEditor(settings, selectedItem);
+                else if (selectedGroup != null) DrawGroupEditor(settings, selectedGroup);
+            }
+        reveal.After(selectedItem?.Id ?? selectedGroup?.Id);
     }
 
     private void DrawNewGroup(BuyingSettings settings)
     {
-        ImGui.SetNextItemWidth(180);
+        ImGui.SetNextItemWidth(Widgets.Px(180));
         ImGui.InputTextWithHint("##buyNewGroup", "New group name", ref newGroup, 64);
         ImGui.SameLine();
         var name = newGroup.Trim();
@@ -91,7 +85,7 @@ public sealed class BuyListTab(Plugin plugin)
         }
         Tip("A group is switched on, off or removed as one. The same item may sit in several groups; a run buys " +
             "them together.");
-        ImGui.SameLine();
+        Widgets.SameLineIfRoom("Import from Teamcraft");
         using (ImRaii.Disabled(plugin.RunActive))
         {
             if (ImGui.Button("Import from Teamcraft")) plugin.TeamcraftImport.Open(null);
@@ -106,67 +100,90 @@ public sealed class BuyListTab(Plugin plugin)
         if (!MarketPilot.Tasks.BuyRun.EnglishClient)
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
                 ImGui.TextWrapped("! " + MarketPilot.Tasks.BuyRun.NotEnglish + " Scan prices still works.");
-        // The label says what the run will do (user request 2026-09-24): with world visits on, a plain run visits every
-        // ticked world of this data centre in order (BuyRun); otherwise, and while visiting, it buys here only.
-        var ticked = settings.CrossWorld && !Worlds.Visiting
-            ? Worlds.DataCentreWorlds().Count(w => settings.Worlds.Contains(w.RowId) && w.RowId != Worlds.Current) : 0;
+        // Buy here is this world only, on the saved budget (M18e, D-123): the run that visited every ticked world is gone.
+        var saved = settings.MaxSpendPerRun;
         using (ImRaii.Disabled(!settings.Enabled))
         {
-            if (ImGui.Button(ticked > 0 ? "Buy on ticked worlds###buyNow" : "Buy here###buyNow")) plugin.Buying.Start();
+            if (ImGui.Button("Buy here###buyNow")) plugin.Buying.Start();
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(!settings.Enabled ? "Buying is off. Turn it on in Settings > Buying."
-                : Worlds.Visiting ? "Buys on this world, straight from the live board. You're visiting another data centre, " +
-                                    "so I stay here until you're home."
-                : ticked > 0
-                    ? $"Buys here, then visits the {ticked} other world(s) ticked in Settings > Buying, in order, whatever " +
-                      "the prices. Skips the price scan; to go only where it's cheapest, Scan prices and approve the route."
-                : plugin.Shopping.RouteUsable && plugin.Shopping.Route is { } ready && ready.Travels
-                    ? "Buys here only, straight from the live board, ignoring the scan. To follow the cheaper route " +
-                      "below, use Approve route and run."
-                    : "Buys here, straight from the live board: no price scan needed. Open the board first, or turn on " +
-                      "world visits to let me walk to it.");
+                : saved == 0 ? "Buy here needs a saved run budget: Settings > Buying > Maximum spend per run. " +
+                               "Or press Shop: it proposes a budget for you to approve."
+                : $"Buys on this world only, straight from the live board, with your saved run budget of {saved:N0} gil. " +
+                  "No price scan. If the board is not open, I walk to it; with no board in this zone, I teleport to a " +
+                  "city whose board I know, at the usual fee." +
+                  (plugin.Shopping.RouteUsable && plugin.Shopping.Route is { Travels: true }
+                      ? " It ignores the route below; to follow that, use Approve and run." : ""));
         ImGui.SameLine();
         if (Theme.DangerButton("STOP##buy")) plugin.EmergencyStop("Buy tab stop");
-        ImGui.SameLine();
-        ImGui.TextDisabled("|");
-        ImGui.SameLine();
+        ImGui.SameLine(0, Widgets.Px(24));
         using (ImRaii.Disabled(plugin.Shopping.Running))
         {
-            // The accent marks the next step (user request 2026-09-24, D-111): Scan prices until a route can be approved,
-            // then "Approve route and run" alone. A stale or empty route makes scanning the next step again.
+            // The accent marks the next step (user request 2026-09-24, D-111): Shop until a route can be approved, then
+            // "Approve and run" alone. A stale or empty route makes Shop the next step again.
             var scanNext = !plugin.Shopping.RouteUsable;
-            if (scanNext ? Theme.PrimaryButton("Scan prices") : ImGui.Button("Scan prices")) plugin.Shopping.Start();
+            if (scanNext ? Theme.PrimaryButton("Shop###shopScan") : ImGui.Button("Shop###shopScan")) plugin.Shopping.Start();
         }
-        Tip("Ask Universalis where each enabled entry is cheapest across your data centre. Reads prices only: nothing travels, " +
-            "nothing is bought, and the live board still decides every purchase.");
+        Tip("Ask Universalis where each enabled entry is cheapest across your data centre, then show the route and a run " +
+            "budget for you to approve. Reads prices only: nothing travels and nothing is bought until you approve, and " +
+            "the live board still decides every purchase.");
         ImGui.SameLine();
         if (ImGui.Button("Buying settings")) plugin.ToggleConfigUi();
         ImGui.SameLine();
-        ImGui.TextDisabled(settings.Enabled
-            ? $"Budget {settings.MaxSpendPerRun:N0} gil/run{(ticked > 0 ? $", here then {ticked} ticked world(s)" : ", this world")}"
-            : "Buying is off");
-        Tip("Scan prices to see what finishing the list would cost, with a button to set the run budget to match.");
+        ImGui.TextDisabled(!settings.Enabled ? "Buying is off"
+            : saved > 0 ? $"Saved limit {saved:N0} gil/run" : "No saved limit: Shop asks each run");
+        Tip("Shop proposes a run budget and you approve it for that one run. Settings > Buying > Maximum spend per run " +
+            "is an upper limit for it, and the budget of Buy here.");
 
-        ImGui.TextWrapped($"{plugin.Buying.Status} | Reserved spend: {plugin.Buying.Spent:N0} gil");
+        var run = plugin.Buying;
+        if (run.Running || run.Status != "Idle" || run.Spent > 0)
+            ImGui.TextWrapped(run.Status + (run.Budget > 0 || run.Spent > 0
+                ? $"  ·  {run.Spent:N0} gil reserved" + (run.Budget > 0 ? $" of {run.Budget:N0}" : "") : ""));
         if (plugin.Buying.CleanupPending && ImGui.Button("Retry travel stop")) plugin.Buying.Stop();
+        DrawReceipt("##marketReceipt", plugin.Buying.Running, plugin.Buying.Receipt, plugin.Buying.EndedEarly);
+        DrawReceipt("##currencyReceipt", plugin.CurrencyRuns.Running, plugin.CurrencyRuns.Receipt, plugin.CurrencyRuns.EndedEarly);
+        DrawCurrencyRun(settings);
         DrawScan();
-        ImGui.Separator();
+    }
+
+    private readonly HashSet<string> dismissed = [];
+
+    /// <summary>What the last run bought, until it is dismissed or another run starts (D-132).</summary>
+    private void DrawReceipt(string id, bool running, RunReceipt receipt, bool early)
+    {
+        if (running || receipt.Empty) { dismissed.Remove(id); return; }
+        if (dismissed.Contains(id)) return;
+        using var card = Theme.Card(id, early ? Tone.Warning : Tone.Success);
+        ImGui.AlignTextToFramePadding();
+        Theme.Icon(early ? FontAwesomeIcon.ExclamationTriangle : FontAwesomeIcon.CheckCircle, early ? Theme.Warning : Theme.Success);
+        ImGui.SameLine();
+        ImGui.TextUnformatted(early ? "The last run ended early" : "The last run is complete");
+        ImGui.SameLine();
+        var width = ImGui.CalcTextSize("Dismiss").X + ImGui.GetStyle().FramePadding.X * 2;
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - width));
+        if (ImGui.Button("Dismiss")) dismissed.Add(id);
+        ImGui.TextWrapped(early ? receipt.AfterEarlyStop() ?? "" : $"Bought {receipt.Summary()}.");
     }
 
     private void DrawAddRow(BuyingSettings settings)
     {
-        ImGui.SetNextItemWidth(320);
+        ImGui.SetNextItemWidth(Widgets.Px(340));
         ImGui.InputTextWithHint("##buyAddSearch", "Add item: type a name or item ID", ref search, 100);
-        if (search != lastSearch)
+        // Items a currency shop gives are found too, though most cannot go on the market board (M20a, D-125). The shop
+        // sheets load in the background, so a search made before they were ready is made again once they are.
+        var shops = plugin.CurrencyShops;
+        if (search != lastSearch || (search.Length > 0 && shops.Ready != searchedWithShops))
         {
             lastSearch = search;
-            results = plugin.Items.Search(search);
+            searchedWithShops = shops.Ready;
+            results = plugin.Items.Search(search, shops.Index.Sells);
+            offerPick = null;
         }
         if (settings.Groups.Count > 0)
         {
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(180);
+            ImGui.SetNextItemWidth(Widgets.Px(180));
             using (var combo = ImRaii.Combo("##buyAddTarget", "Add to: " + GroupName(settings, addTarget)))
             {
                 if (combo.Success)
@@ -181,9 +198,11 @@ public sealed class BuyListTab(Plugin plugin)
             }
             Tip("Which group a new item is added to.");
         }
-        ImGui.SameLine();
-        ImGui.TextDisabled("whole stacks only; caps and travel are in Settings > Buying");
+        const string hint = "whole stacks only; caps and travel are in Settings > Buying";
+        Widgets.SameLineIfRoom(ImGui.CalcTextSize(hint).X);
+        ImGui.TextDisabled(hint);
 
+        if (offerPick is { } pick) { DrawOfferPick(settings, pick); return; }
         if (results.Count == 0) return;
         using var child = ImRaii.Child("##buySearchResults",
             new Vector2(0, Math.Min(results.Count, 6) * ImGui.GetFrameHeightWithSpacing() + 4), true);
@@ -191,50 +210,81 @@ public sealed class BuyListTab(Plugin plugin)
         foreach (var r in results)
         {
             using var id = ImRaii.PushId((int)r.Id);
-            var label = r.IsMarketable ? $"{r.Name}  (#{r.Id})" : $"{r.Name}  (#{r.Id}, not marketable)";
+            Widgets.ItemIcon(plugin, r.Id);
+            var gil = plugin.Vendors.Index.GilPrice(r.Id);
+            if (gil != null || shops.Index.Sells(r.Id))
+            {
+                if (ImGui.Button("Vendors"))
+                {
+                    offerPick = new(r, shops.OffersFor(r.Id), gil, NearestVendor(r.Id));
+                    return;
+                }
+                Tip("NPCs sell this item, for gil or for a currency (tomestones, scrips, seals, tokens). See who, where and " +
+                    "for how much, then choose. Press the item's name instead to add it for the market board.");
+                ImGui.SameLine();
+            }
+            var label = (r.IsMarketable ? $"{r.Name}  (#{r.Id})" : $"{r.Name}  (#{r.Id}, not marketable)") +
+                (gil is { } price ? $"  ·  {price:N0} gil from an NPC" : "");
             using (ImRaii.Disabled(!r.IsMarketable))
             {
                 if (ImGui.Selectable(label))
                 {
-                    // One NQ entry per item in each group; other groups may ask for the same item (D-086).
-                    if (!settings.Items.Any(i => i.ItemId == r.Id && !i.Hq && settings.GroupOf(i)?.Id == addTarget))
-                    {
-                        var item = new BuyItem { ItemId = r.Id, Name = r.Name, GroupId = addTarget, Limits = LimitMode.Auto };
-                        settings.Items.Add(item);
-                        selectedId = item.Id; // Open the editor: quantity and stock mode are worth a look.
-                        plugin.MarkDirty();
-                    }
-                    search = lastSearch = string.Empty;
-                    results = [];
+                    AddMarketEntry(settings, r);
                     return;
                 }
             }
         }
     }
 
+    /// <summary>Adds the item for the market board, or opens the entry that is already there.</summary>
+    private void AddMarketEntry(BuyingSettings settings, ItemInfo info)
+    {
+        // One NQ entry per item in each group; other groups may ask for the same item (D-086).
+        var item = settings.Items.FirstOrDefault(i => i.Source == BuySource.Market && i.ItemId == info.Id && !i.Hq &&
+            settings.GroupOf(i)?.Id == addTarget);
+        if (item == null)
+        {
+            item = new BuyItem { ItemId = info.Id, Name = info.Name, GroupId = addTarget, Limits = LimitMode.Auto };
+            settings.Items.Add(item);
+            plugin.MarkDirty();
+        }
+        selectedId = item.Id; // Open the editor: quantity and stock mode are worth a look.
+        selectedGroupId = null;
+        offerPick = null;
+        search = lastSearch = string.Empty;
+        results = [];
+    }
+
+    /// <summary>The gil vendor a price scan would name (D-091): in this zone, else in the preferred city, else the cheapest teleport.</summary>
+    private VendorOffer? NearestVendor(uint itemId) => VendorChoice.Choose(plugin.Vendors.OffersFor(itemId),
+        Plugin.ClientState.TerritoryType, MarketPilot.Game.Travel.Preferred, MarketPilot.Game.Travel.TeleportRank);
+
     private void DrawTable(BuyingSettings settings)
     {
         if (settings.Items.Count == 0 && settings.Groups.Count == 0)
         {
-            ImGui.TextDisabled("No items yet. Search above to add one, then set its price ceiling and budget.");
+            Theme.Empty(FontAwesomeIcon.ShoppingBasket, "Nothing to buy yet",
+                "Search above to add an item. Its price ceiling and budget are worked out for you.");
+            ImGui.Spacing();
+            Theme.CenterNext(ImGui.CalcTextSize("Import from Teamcraft").X + ImGui.GetStyle().FramePadding.X * 2);
+            using (ImRaii.Disabled(plugin.RunActive))
+                if (ImGui.Button("Import from Teamcraft##empty")) plugin.TeamcraftImport.Open(null);
             return;
         }
 
-        const ImGuiTableFlags flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders | ImGuiTableFlags.Resizable |
-                                      ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.Sortable;
-        using var table = ImRaii.Table("##buyList", 9, flags);
+        using var table = Widgets.ListTable("##buyRows", 9, 940);
         if (!table.Success) return;
 
-        ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("On", ImGuiTableColumnFlags.WidthFixed, 28);
-        ImGui.TableSetupColumn("Stock", ImGuiTableColumnFlags.WidthFixed, 40);
+        ImGui.TableSetupScrollFreeze(3, 1);
+        ImGui.TableSetupColumn("On", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(30));
+        ImGui.TableSetupColumn("Stock", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(58));
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch | ImGuiTableColumnFlags.DefaultSort);
-        ImGui.TableSetupColumn("Q", ImGuiTableColumnFlags.WidthFixed, 32);
-        ImGui.TableSetupColumn("Qty.", ImGuiTableColumnFlags.WidthFixed, 48);
-        ImGui.TableSetupColumn("Holding", ImGuiTableColumnFlags.WidthFixed, 110);
-        ImGui.TableSetupColumn("Max Gil / Unit", ImGuiTableColumnFlags.WidthFixed, 96);
-        ImGui.TableSetupColumn("Budget", ImGuiTableColumnFlags.WidthFixed, 90);
-        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("Q", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(36));
+        ImGui.TableSetupColumn("Qty.", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(54));
+        ImGui.TableSetupColumn("Holding", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(100));
+        ImGui.TableSetupColumn("Max Gil / Unit", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(118));
+        ImGui.TableSetupColumn("Budget", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(98));
+        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(164));
         ImGui.TableHeadersRow();
 
         var rows = settings.Items.Where(i => filter.Length == 0 ||
@@ -272,6 +322,7 @@ public sealed class BuyListTab(Plugin plugin)
     {
         var key = group?.Id ?? Guid.Empty;
         ImGui.TableNextRow();
+        if (group is { Enabled: false }) Theme.TintRow(Tone.Neutral, 0.10f); else Theme.TintRow(Tone.Accent, 0.12f);
         ImGui.TableNextColumn();
         if (group != null)
         {
@@ -288,23 +339,25 @@ public sealed class BuyListTab(Plugin plugin)
         ImGui.TableNextColumn();
         ImGui.TableNextColumn();
         ImGui.SetNextItemOpen(filter.Length > 0 || !collapsed.Contains(key), ImGuiCond.Always);
-        var label = $"{group?.Name ?? "Ungrouped"}  ({count:N0} entr{(count == 1 ? "y" : "ies")})" +
-                    (group is { Enabled: false } ? "  — off" : "");
+        var label = group?.Name ?? "Ungrouped";
         bool open;
+        ImGui.AlignTextToFramePadding();
         using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted, group is { Enabled: false }))
-            open = ImGui.TreeNodeEx("##group", ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanAvailWidth, label);
+            open = ImGui.TreeNodeEx("##group", ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.AllowItemOverlap, label);
         if (ImGui.IsItemClicked() && filter.Length == 0) { if (!collapsed.Remove(key)) collapsed.Add(key); }
+        ImGui.SameLine();
+        ImGui.TextDisabled($"{count:N0}{(group is { Enabled: false } ? " · off" : "")}");
         if (group == null) return open;
-
-        for (var column = 3; column < 8; column++) ImGui.TableNextColumn();
-        ImGui.TableNextColumn();
-        if (ImGui.SmallButton("Edit group")) { selectedGroupId = group.Id; selectedId = null; confirmRemove = false; }
         if (group.Source != "Manual")
         {
             ImGui.SameLine();
-            ImGui.TextDisabled(group.Source);
+            ImGui.TextDisabled("· " + group.Source);
             if (group.ImportedAt is { } at) Tip($"Imported {at.ToLocalTime():yyyy-MM-dd HH:mm}.");
         }
+
+        for (var column = 3; column < 8; column++) ImGui.TableNextColumn();
+        ImGui.TableNextColumn();
+        if (ImGui.Button("Edit group")) { selectedGroupId = group.Id; selectedId = null; confirmRemove = false; }
         return open;
     }
 
@@ -333,25 +386,35 @@ public sealed class BuyListTab(Plugin plugin)
                 : "Off: Qty. is how many to buy in one run, whatever you already hold.");
 
             ImGui.TableNextColumn();
+            using var quiet = ImRaii.PushColor(ImGuiCol.Text, Theme.Muted, !item.Enabled || settings.GroupOf(item) is { Enabled: false });
             if (indent) ImGui.Indent();
-            if (ImGui.Selectable(item.Name.Length > 0 ? item.Name : $"#{item.ItemId}", selectedId == item.Id))
+            if (Widgets.ItemRow(plugin, item.ItemId, item.Hq, item.Name, selectedId == item.Id))
             { selectedId = selectedId == item.Id ? null : item.Id; selectedGroupId = null; }
             if (indent) ImGui.Unindent();
-            VendorTag(item);
+            var currency = item.Source == BuySource.CurrencyShop;
+            if (currency) CurrencyTag(item); else VendorTag(item);
 
             ImGui.TableNextColumn(); ImGui.Text(item.Hq ? "HQ" : "NQ");
-            ImGui.TableNextColumn(); ImGui.Text(item.Quantity.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.Number(item.Quantity.ToString("N0"));
 
             ImGui.TableNextColumn(); Holding(item);
-            ImGui.TableNextColumn(); LimitCell(item, ceiling: true);
-            ImGui.TableNextColumn(); LimitCell(item, ceiling: false);
+            // A currency-shop entry has no gil limits: these two columns show its cost and what is held (user decision
+            // 2026-11-28, D-125).
+            ImGui.TableNextColumn(); if (currency) CostCell(item); else LimitCell(item, ceiling: true);
+            ImGui.TableNextColumn(); if (currency) HeldCell(item); else LimitCell(item, ceiling: false);
 
             ImGui.TableNextColumn();
             var skip = Status(settings, item);
-            if (skip != null)
+            if (currency)
+            {
+                var (label, tone, why) = CurrencyStatus(settings, item);
+                Theme.Pill(label, tone, ImGui.GetContentRegionAvail().X);
+                Tip(why + HowItIsBought);
+            }
+            else if (skip != null)
             {
                 var (label, tone) = StatusPill(skip);
-                Theme.Pill(label, tone);
+                Theme.Pill(label, tone, ImGui.GetContentRegionAvail().X);
                 Tip(skip);
             }
             else if (Effective(item).Unlimited)
@@ -388,16 +451,17 @@ public sealed class BuyListTab(Plugin plugin)
                 : "Sold by NPCs only after a quest, so AutoTataru does not offer it as a vendor purchase.");
             return;
         }
-        var lines = offers.Take(8).Select(o => $"{o.NpcName} — {o.Place.Zone}" +
-            (o.Place.HasAetheryte ? "" : " (no aetheryte in this zone)") + (o.Learned ? " (seen in game)" : "") +
-            $", {o.Price:N0} gil");
-        ImGui.SetTooltip($"Sold by {offers.Count} NPC placement(s) for gil:\n" + string.Join("\n", lines) +
-            (offers.Count > 8 ? $"\n…and {offers.Count - 8} more." : "") +
-            "\n\nThe price is the item's standard vendor price. " + (plugin.Settings.Buying.VendorItemsOnMarket
+        ImGui.SetTooltip(VendorList(offers) + "\n\nThe price is the item's standard vendor price. " + (plugin.Settings.Buying.VendorItemsOnMarket
                 ? "Settings > Buying lets runs buy vendor items on the market board, so this is information only."
                 : "Runs never pay the board more than a reachable NPC, and Scan prices leaves cheaper-from-NPC items " +
                   "for you to buy there. Settings > Buying can let the board buy them instead."));
     }
+
+    private static string VendorList(IReadOnlyList<VendorOffer> offers) =>
+        $"Sold by {offers.Count} NPC placement(s) for gil:\n" + string.Join("\n", offers.Take(8).Select(o =>
+            $"{o.NpcName} — {o.Place.Zone}" + (o.Place.HasAetheryte ? "" : " (no aetheryte in this zone)") +
+            (o.Learned ? " (seen in game)" : "") + $", {o.Price:N0} gil")) +
+        (offers.Count > 8 ? $"\n…and {offers.Count - 8} more." : "");
 
     /// <summary>What a run actually buys for this entry: the entry itself, or the combination it is part of.</summary>
     private BuyItem Effective(BuyItem item) => merged.TryGetValue(item.Id, out var m) ? m.Item : item;
@@ -417,21 +481,23 @@ public sealed class BuyListTab(Plugin plugin)
     private void DrawGroupEditor(BuyingSettings settings, BuyGroup group)
     {
         var count = settings.Items.Count(i => i.GroupId == group.Id);
-        ImGui.Text($"Group: {group.Name}");
+        ImGui.AlignTextToFramePadding();
+        Theme.Icon(FontAwesomeIcon.FolderOpen, Theme.AccentText);
         ImGui.SameLine();
-        if (ImGui.SmallButton("Close")) { selectedGroupId = null; confirmRemove = false; }
-        ImGui.SameLine();
+        ImGui.TextUnformatted(group.Name);
         if (!confirmRemove)
         {
-            if (ImGui.SmallButton("Remove group")) confirmRemove = true;
+            if (Widgets.EditorButtons("Remove group", out var remove)) selectedGroupId = null;
             Tip("Removes the group and every entry in it. Move entries you want to keep to another group first.");
+            if (remove) confirmRemove = true;
         }
         else
         {
+            ImGui.SameLine(0, Widgets.Px(24));
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
-                ImGui.Text($"Remove \"{group.Name}\" and its {count:N0} entr{(count == 1 ? "y" : "ies")}?");
+                ImGui.TextUnformatted($"Remove it and its {count:N0} entr{(count == 1 ? "y" : "ies")}?");
             ImGui.SameLine();
-            if (Theme.DangerSmallButton("Yes, remove"))
+            if (Theme.DangerButton("Yes, remove"))
             {
                 settings.Items.RemoveAll(i => i.GroupId == group.Id);
                 settings.Groups.Remove(group);
@@ -441,11 +507,11 @@ public sealed class BuyListTab(Plugin plugin)
                 return;
             }
             ImGui.SameLine();
-            if (ImGui.SmallButton("Cancel")) confirmRemove = false;
+            if (ImGui.Button("Cancel")) confirmRemove = false;
         }
 
         var name = group.Name;
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(Widgets.Px(240));
         if (ImGui.InputTextWithHint("Name##groupName", "Group name", ref name, 64) && name.Trim().Length > 0)
         {
             group.Name = name.Trim();
@@ -483,73 +549,135 @@ public sealed class BuyListTab(Plugin plugin)
         if (plugin.ImportLimits.Status.Length > 0) ImGui.TextDisabled(plugin.ImportLimits.Status);
     }
 
+    /// <summary>
+    /// What a currency run would buy now, the totals it may spend, and the one approval (M20c, D-128). Nothing talks to
+    /// an NPC until the button is pressed, and the run cannot spend more than the totals shown on it.
+    /// </summary>
+    private void DrawCurrencyRun(BuyingSettings settings)
+    {
+        var run = plugin.CurrencyRuns;
+        var plan = run.Preview();
+        if (plan.Stops.Count == 0 && !run.Running) return;
+        using var card = Theme.Card("##currencyCard", plan.Buys ? Tone.Accent : Tone.Neutral);
+        using var node = ImRaii.TreeNode("Currency shops###currencyRun", ImGuiTreeNodeFlags.DefaultOpen);
+        if (run.Status != "Idle") { ImGui.SameLine(); ImGui.TextDisabled(run.Status); }
+        if (!node.Success) return;
+        foreach (var stop in plan.Stops)
+        {
+            var request = stop.Request;
+            Widgets.ItemIcon(plugin, request.ItemId);
+            if (stop.Planned > 0)
+                ImGui.TextWrapped($"{request.Name}: {stop.Planned:N0} for " +
+                    CostText(request.Costs!.Select(c => new CurrencyAmount(c.ItemId, (uint)Math.Min((ulong)c.Amount * (ulong)stop.Planned, uint.MaxValue))).ToList(), false) +
+                    $", from {request.NpcName} ({request.Zone})." + (request.Route.Length > 0 ? " " + request.Route : "") +
+                    (stop.Planned < stop.Wanted ? $" {stop.Wanted:N0} are wanted; you hold enough for {stop.Planned:N0}." : ""));
+            else
+                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted))
+                    ImGui.TextWrapped($"{request.Name}: not bought. {stop.Skip}");
+        }
+        var totals = plan.Totals.Select(t => new CurrencyAmount(t.Key, t.Value)).ToList();
+        var busy = plugin.RunActive;
+        using (ImRaii.Disabled(!plan.Buys || busy || !settings.Enabled || plugin.Halt.IsHalted))
+        {
+            if (Theme.PrimaryButton(plan.Buys ? $"Approve {CostText(totals, true)} and exchange###approveCurrency"
+                    : "Approve and exchange###approveCurrency"))
+                run.Start(plan.Totals);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(!settings.Enabled ? "Buying is off. Turn it on in Settings > Buying."
+                : plugin.Halt.IsHalted ? "Halted. Clear the halt first."
+                : busy ? "Another run is active."
+                : !plan.Buys ? "Nothing can be bought now. Each line above says why."
+                : "I go to the NPC, open the shop and exchange. For an NPC in another zone I use the game's teleport at " +
+                  "its usual fee, and the city aethernet through Lifestream when that saves a walk. The run spends at most " +
+                  $"{CostText(totals, false)}. Before each \"Yes\" I check the item, the quantity and the cost in the game's " +
+                  "question; after each exchange I check your bags and your currency. STOP halts it at any point.");
+        if (!run.Running) return;
+        ImGui.SameLine();
+        ImGui.TextDisabled("Reserved: " + run.SpentText());
+    }
+
     /// <summary>Where Universalis says each entry is cheapest. Advisory: the live board decides every purchase.</summary>
     private void DrawScan()
     {
         var scanner = plugin.Shopping;
         if (!scanner.Attempted) return;
-        using var node = ImRaii.TreeNode($"Cheapest worlds — {scanner.Status}###buyScan", ImGuiTreeNodeFlags.DefaultOpen);
+        using var card = Theme.Card("##scanCard", scanner.RouteUsable ? Tone.Accent : Tone.Neutral);
+        using var node = ImRaii.TreeNode("Cheapest worlds###buyScan", ImGuiTreeNodeFlags.DefaultOpen);
+        if (scanner.Running || scanner.ScannedAt != null)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled(scanner.Running ? "scanning…" : "scanned " + Ago(scanner.ScannedAt!.Value));
+        }
         if (!node.Success) return;
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(scanner.Status);
         if (scanner.Results.Count == 0) return;
         DrawRoute(scanner);
         DrawVendorPicks(scanner);
 
-        using var table = ImRaii.Table("##buyScanTable", 7, ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders |
+        // Folded, so the list below stays in view; what it would show missing is said here instead.
+        var missing = scanner.Results.Where(r => r.Scan.Best == null && r.Vendor == null && r.Scan.Wanted > 0).ToList();
+        if (missing.Count > 0)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
+                ImGui.TextWrapped($"Not on this route: {string.Join(", ", missing.Select(r => r.Item.Name))}. The price table says why.");
+        using var details = ImRaii.TreeNode($"Price table ({scanner.Results.Count:N0})###scanDetails");
+        if (!details.Success) return;
+        using var table = ImRaii.Table("##buyScanRows", 7, ImGuiTableFlags.RowBg | Widgets.TableLines |
             ImGuiTableFlags.SizingStretchProp);
         if (!table.Success) return;
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("Wanted", ImGuiTableColumnFlags.WidthFixed, 56);
-        ImGui.TableSetupColumn("Cheapest world", ImGuiTableColumnFlags.WidthFixed, 110);
-        ImGui.TableSetupColumn("Units", ImGuiTableColumnFlags.WidthFixed, 50);
-        ImGui.TableSetupColumn("Est. total", ImGuiTableColumnFlags.WidthFixed, 84);
-        ImGui.TableSetupColumn("Saving vs here", ImGuiTableColumnFlags.WidthFixed, 96);
-        ImGui.TableSetupColumn("Data age", ImGuiTableColumnFlags.WidthFixed, 74);
+        ImGui.TableSetupColumn("Wanted", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(60));
+        ImGui.TableSetupColumn("Cheapest world", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(200));
+        ImGui.TableSetupColumn("Units", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(56));
+        ImGui.TableSetupColumn("Est. total", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(90));
+        ImGui.TableSetupColumn("Saving vs here", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(110));
+        ImGui.TableSetupColumn("Data age", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(74));
         ImGui.TableHeadersRow();
 
         foreach (var row in scanner.Results)
         {
             ImGui.TableNextRow();
-            ImGui.TableNextColumn(); ImGui.Text(row.Item.Name);
-            ImGui.TableNextColumn(); ImGui.Text(row.Scan.Wanted.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.ItemIcon(plugin, row.Item.ItemId, row.Item.Hq); ImGui.TextUnformatted(row.Item.Name);
+            ImGui.TableNextColumn(); Widgets.Number(row.Scan.Wanted.ToString("N0"));
             if (row.Vendor is { } npc)
             {
                 ImGui.TableNextColumn();
                 using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success)) ImGui.Text("NPC " + npc.Offer.NpcName);
                 Tip($"{npc.Reason}\nLeft out of the route: buy it from {npc.Offer.NpcName} in {npc.Offer.Place.Zone} " +
                     "yourself.");
-                ImGui.TableNextColumn(); ImGui.Text(npc.Units.ToString("N0"));
-                ImGui.TableNextColumn(); ImGui.Text(npc.Total.ToString("N0"));
+                ImGui.TableNextColumn(); Widgets.Number(npc.Units.ToString("N0"));
+                ImGui.TableNextColumn(); Widgets.Number(npc.Total.ToString("N0"));
                 Tip($"{npc.Offer.Price:N0} gil each, no market tax; the teleport fee is extra.");
                 ImGui.TableNextColumn();
                 if (npc.Saving is { } s and > 0)
-                    using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success)) ImGui.Text(s.ToString("N0"));
-                else ImGui.TextDisabled("—");
+                    using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success)) Widgets.Number(s.ToString("N0"));
+                else { Widgets.Right("—"); ImGui.TextDisabled("—"); }
                 ImGui.TableNextColumn(); ImGui.Text(Age(row.Age));
                 continue;
             }
             if (row.Scan.Best is not { } best)
             {
                 ImGui.TableNextColumn();
-                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.Text(row.Scan.Note ?? "—");
-                ImGui.TableNextColumn(); ImGui.Text("—");
-                ImGui.TableNextColumn(); ImGui.Text("—");
-                ImGui.TableNextColumn(); ImGui.Text("—");
+                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(row.Scan.Note ?? "—");
+                ImGui.TableNextColumn(); Widgets.Number("—");
+                ImGui.TableNextColumn(); Widgets.Number("—");
+                ImGui.TableNextColumn(); Widgets.Number("—");
                 ImGui.TableNextColumn(); ImGui.Text(Age(row.Age));
                 continue;
             }
             var here = best.WorldId == row.Scan.Home?.WorldId;
             ImGui.TableNextColumn();
-            using (ImRaii.PushColor(ImGuiCol.Text, here ? ImGuiColors.DalamudWhite : Theme.Success))
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success, !here))
                 ImGui.Text(here ? row.BestWorld + " (here)" : row.BestWorld);
             ImGui.TableNextColumn();
-            ImGui.Text(best.Units.ToString("N0"));
+            Widgets.Number(best.Units.ToString("N0"));
             if (best.Units != row.Scan.Wanted) Tip($"{best.Units:N0} units in whole stacks against {row.Scan.Wanted:N0} wanted.");
-            ImGui.TableNextColumn(); ImGui.Text(best.Total.ToString("N0"));
+            ImGui.TableNextColumn(); Widgets.Number(best.Total.ToString("N0"));
             Tip($"About {best.UnitCost:N0} gil per unit including an estimated {ShoppingScan.EstimatedTax:P0} tax.");
             ImGui.TableNextColumn();
             if (row.Scan.Saving is { } saving && saving > 0)
-                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success)) ImGui.Text(saving.ToString("N0"));
-            else ImGui.TextDisabled("—");
+                using (ImRaii.PushColor(ImGuiCol.Text, Theme.Success)) Widgets.Number(saving.ToString("N0"));
+            else { Widgets.Right("—"); ImGui.TextDisabled("—"); }
             ImGui.TableNextColumn(); ImGui.Text(Age(row.Age));
             Tip($"How stale Universalis says its own data is for {row.Item.Name}.");
         }
@@ -566,9 +694,23 @@ public sealed class BuyListTab(Plugin plugin)
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(scanner.Describe(route));
             return;
         }
-        ImGui.TextWrapped("Route: " + scanner.Describe(route));
-        if (route.Skipped.Count > 0)
-            Tip("A world is skipped when its total saving is under Settings > Buying > minimum saving per world.");
+        for (var i = 0; i < route.Stops.Count; i++)
+        {
+            var stop = route.Stops[i];
+            var home = stop.WorldId == route.HomeWorldId;
+            Theme.Pill($"{i + 1}  {scanner.NameOf(stop.WorldId)}{(home ? " (here)" : "")}", home ? Tone.Neutral : Tone.Accent);
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextWrapped(string.Join(", ", stop.Items.Select(x => $"{x.Offer.Units:N0} {x.Item.Name}")) +
+                $"  ·  about {stop.EstimatedSpend:N0} gil");
+        }
+        ImGui.TextWrapped($"About {route.EstimatedSpend:N0} gil in all, {route.SavingSummary()}. Nothing moves until you approve it.");
+        if (scanner.RouteNotes(route) is { Length: > 0 } notes)
+        {
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(notes);
+            if (route.Skipped.Count > 0)
+                Tip("A world is skipped when its total saving is under Settings > Buying > minimum saving per world.");
+        }
         // Lifestream chooses the arrival city; a board must be known there before a route can reach one.
         var arrival = plugin.Configuration.ArrivalTerritory is var known and not 0 ? known : Plugin.ClientState.TerritoryType;
         var located = plugin.Configuration.BoardSpots.Count > 0;
@@ -578,70 +720,80 @@ public sealed class BuyListTab(Plugin plugin)
         if (route.Travels && !located)
         {
             using var yellow = ImRaii.PushColor(ImGuiCol.Text, Theme.Warning);
-            ImGui.TextWrapped("! No market board has been located yet, so an arrival would have nowhere to go. " +
-                "Stand at any city's board and run a buy from the Buy List once; the run can then teleport there itself.");
+            ImGui.TextWrapped("No market board has been located yet, so an arrival would have nowhere to go. " +
+                "Open any city's market board once; I remember where it stands, and the run can then teleport there itself.");
         }
         var stale = !scanner.RouteUsable;
         var busy = plugin.Buying.Running || plugin.RunActive;
-        using (ImRaii.Disabled(stale || busy || !plugin.Settings.Buying.Enabled || (route.Travels && !located)))
+        var settings = plugin.Settings.Buying;
+        var saved = settings.MaxSpendPerRun;
+        var proposal = scanner.Proposal;
+        // Each new scan puts its proposal in the field. The figure is the budget of one run and is never saved (D-123).
+        if (figureFor != scanner.ScannedAt) { figureFor = scanner.ScannedAt; figure = proposal ?? 0; }
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Run budget for this route:");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(Widgets.Px(150));
+        using (ImRaii.Disabled(busy))
+            Widgets.OptionalGil("##approveFigure", figure, v => figure = v ?? 0);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("The most this run may spend, tax included. It starts at the proposed figure; make it lower " +
+                "or higher before you approve. It is used for this run only and is not saved." +
+                (saved > 0 ? $" Your saved limit is {saved:N0} gil." : ""));
+        ImGui.SameLine();
+        var refused = ShopApproval.Check(figure, saved);
+        using (ImRaii.Disabled(stale || busy || !settings.Enabled || (route.Travels && !located) || refused != null))
         {
-            if (Theme.PrimaryButton(route.Travels ? "Approve route and run" : "Run here")) plugin.Buying.Start(route);
+            if (Theme.PrimaryButton($"Approve {figure:N0} gil and run###approveRun")) plugin.Buying.Start(route, figure);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(stale ? $"These prices are over {MarketPilot.Tasks.ShoppingScanner.RouteLifetime.TotalMinutes:N0} minutes old; scan again."
+            ImGui.SetTooltip(stale ? scanner.Offer.Refusal ?? "Press Shop again."
                 : busy ? "Another run is active."
-                : !plugin.Settings.Buying.Enabled ? "Buying is off. Turn it on in Settings > Buying."
-                : route.Travels && !located ? "No board located in this city yet; arrivals would have nothing to walk to."
-                : route.Travels
-                    ? "Runs the whole route unattended: travel and buy at each stop" +
-                      (plugin.Settings.Buying.ReturnHome ? ", then return home" : "") + ". STOP halts it at any point."
-                    : "Buys here; no travel is needed for this plan.");
-        ImGui.SameLine();
-        ImGui.TextDisabled($"About {route.EstimatedSpend:N0} gil, {route.SavingSummary()}");
-        DrawTally(scanner, busy);
+                : !settings.Enabled ? "Buying is off. Turn it on in Settings > Buying."
+                : route.Travels && !located ? "No board located yet; arrivals would have nothing to walk to."
+                : refused ?? ((route.Travels
+                    ? "Runs the whole route unattended: travel and buy at each stop, teleport fees extra" +
+                      (settings.ReturnHome ? ", then return home" : "") + ". STOP halts it at any point."
+                    : "Buys here; no world travel is needed for this plan. I walk to the market board if it is not open.") +
+                    $" The run spends at most {figure:N0} gil" + (settings.FinishOrderOverBudget
+                        ? ", except that one stack that completes an order may go past it, once (Settings > Buying)."
+                        : ".")));
+        // Said in the open, not only on hover: the button went grey because of something the player just did (D-135).
+        if (!busy && scanner.Offer is { Used: false, Fresh: true, Refusal: { } changed })
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning)) ImGui.TextWrapped(changed);
+        DrawBudgetNote(scanner, proposal, saved);
     }
 
+    /// <summary>The run budget typed for the scanned route, and the scan it belongs to (M18e, D-123).</summary>
+    private uint figure;
+    private DateTimeOffset? figureFor;
+
     /// <summary>
-    /// What finishing the list costs against the run budget, with one click to match it (user request 2026-09-24,
-    /// D-119). The route's figure stops at the run budget, so it cannot answer "how much do I need?" by itself.
+    /// What finishing the list costs, how the proposed figure was made from it, and a warning when the typed figure is
+    /// above the proposal (M18e, D-123; the cost line is D-119's). The route's own figure is what was planned; this is
+    /// what the run may spend.
     /// </summary>
-    private void DrawTally(MarketPilot.Tasks.ShoppingScanner scanner, bool busy)
+    private void DrawBudgetNote(MarketPilot.Tasks.ShoppingScanner scanner, uint? proposal, uint saved)
     {
-        if (scanner.Tally is not { Needed: > 0 } tally) return;
-        var settings = plugin.Settings.Buying;
-        var budget = settings.MaxSpendPerRun;
-        var covered = budget >= tally.Needed;
-        using (ImRaii.PushColor(ImGuiCol.Text, covered ? Theme.Success : Theme.Warning))
-            ImGui.TextUnformatted(covered
-                ? $"To finish the list: about {tally.Needed:N0} gil. Your {budget:N0} run budget covers it."
-                : $"To finish the list: about {tally.Needed:N0} gil, more than your {budget:N0} run budget.");
-        Tip("Every route entry bought in full on its route world, within its own ceiling and budget, with an estimated " +
-            $"{ShoppingScan.EstimatedTax:P0} tax. Items cheaper from an NPC are left out: you buy those yourself. Prices " +
-            "move, so the live board decides every purchase.");
-        if (!covered)
-        {
-            var suggested = tally.SuggestedBudget;
-            ImGui.SameLine();
-            using (ImRaii.Disabled(busy))
-            {
-                if (ImGui.Button($"Set run budget to {suggested:N0}"))
-                {
-                    plugin.Decisions.Record("Buy", "Run budget set", $"{budget:N0} -> {suggested:N0} gil, the last price " +
-                        "scan's estimate to finish the Buy List on its route, rounded up to the next 1,000.");
-                    settings.MaxSpendPerRun = suggested;
-                    plugin.MarkDirty();
-                }
-            }
-            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(busy ? "Wait for the active run to end."
-                    : "Sets Settings > Buying > Most I may spend in one run. It still caps every run, so check the " +
-                      "number first. Scan prices again afterwards to plan the route with it.");
-        }
+        if (scanner.Tally is not { Needed: > 0 } tally || proposal is not { } proposed) return;
+        var headroom = Math.Clamp(plugin.Settings.Buying.BudgetHeadroomPercent, 0, ShopApproval.MaxHeadroomPercent);
+        var held = saved > 0 && proposed == saved; // the saved limit, not the headroom, decided the proposal
+        using (ImRaii.PushColor(ImGuiCol.Text, proposed >= tally.Needed ? Theme.Success : Theme.Warning))
+            ImGui.TextWrapped($"To finish the list: about {tally.Needed:N0} gil. Proposed budget {proposed:N0}: " +
+                (held ? proposed >= tally.Needed ? "the estimate plus headroom, held at your saved limit."
+                        : "your saved limit, which is less than the estimate."
+                    : $"the estimate plus {headroom}% headroom, rounded up."));
+        Tip("The estimate is every route entry bought in full on its route world, within its own ceiling and budget, with an " +
+            $"estimated {ShoppingScan.EstimatedTax:P0} tax. Items cheaper from an NPC are left out: you buy those yourself. " +
+            "The headroom is there because the live board differs from Universalis data; Settings > Buying > Budget " +
+            "headroom changes it. The live board decides every purchase.");
+        if (figure > proposed)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
+                ImGui.TextUnformatted($"{figure - proposed:N0} gil above the proposed budget. Check the number before you approve.");
+        else if (figure > 0 && figure < tally.Needed)
+            ImGui.TextDisabled($"Below the estimate: the run stops buying at {figure:N0} gil, before the list is complete.");
         if (tally.Short.Count > 0)
             ImGui.TextDisabled($"Even then, whole stacks within their limits won't finish {string.Join(", ", tally.Short)}.");
-        if (scanner.ScannedBudget != budget)
-            ImGui.TextDisabled($"This route was planned with a {scanner.ScannedBudget:N0} run budget. Scan prices again to plan " +
-                $"with {budget:N0}.");
     }
 
     /// <summary>Items an NPC sells for less than the market: left out of the route for the player to buy there (D-095).</summary>
@@ -670,7 +822,7 @@ public sealed class BuyListTab(Plugin plugin)
         var held = stock.Total;
         var target = Math.Max(1, item.Quantity);
         ImGui.ProgressBar(Math.Clamp((float)held / target, 0f, 1f),
-            new Vector2(100 * ImGuiHelpers.GlobalScale, ImGui.GetTextLineHeight()), $"{held:N0} / {item.Quantity:N0}");
+            new Vector2(-1, ImGui.GetFrameHeight()), $"{held:N0} / {item.Quantity:N0}");
         if (!ImGui.IsItemHovered()) return;
         var summary = item.KeepInStock
             ? held >= item.Quantity
@@ -695,15 +847,19 @@ public sealed class BuyListTab(Plugin plugin)
 
     private static void Limit(uint value, string what)
     {
-        if (value > 0) { ImGui.Text(value.ToString("N0")); return; }
-        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning)) ImGui.Text("No limit");
+        if (value > 0) { Widgets.Number(value.ToString("N0")); return; }
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning)) Widgets.Number("No limit");
         Tip($"No cap on {what}: this entry pays whatever the market asks, up to the run budget.");
     }
+
+    /// <summary>The last automatic ceiling for this data centre and margin; one worked out under others is not shown (D-130).</summary>
+    private AutoLimitBook.Entry? SavedLimit(BuyItem item) =>
+        plugin.AutoLimitBook.Get(item.ItemId, item.Hq, Worlds.DataCentre, plugin.Settings.Buying.ImportMarginPercent);
 
     /// <summary>The ceiling or budget as a run would use it: the typed value, or the automatic one (D-094).</summary>
     private (uint? Value, string Reason)? AutoValue(BuyItem item, bool ceiling)
     {
-        if (plugin.AutoLimitBook.Get(item.ItemId, item.Hq) is not { } entry) return null;
+        if (SavedLimit(item) is not { } entry) return null;
         if (entry.Ceiling is not { } c) return (null, entry.Reason);
         var capped = AutoLimits.Capped(c, item.MaxUnitPrice);
         if (ceiling) return (capped, entry.Reason);
@@ -718,21 +874,21 @@ public sealed class BuyListTab(Plugin plugin)
             Limit(ceiling ? item.MaxUnitPrice : item.MaxSpend, ceiling ? "gil per unit" : "gil for this entry in one run");
             return;
         }
-        var at = plugin.AutoLimitBook.Get(item.ItemId, item.Hq)?.At;
+        var at = SavedLimit(item)?.At;
         switch (AutoValue(item, ceiling))
         {
             case null:
-                ImGui.TextDisabled("Auto");
+                Widgets.Right("Auto"); ImGui.TextDisabled("Auto");
                 Tip("Worked out from recent sales on your data centre when you Scan prices or start a run.");
                 break;
             case ({ } value, var reason):
-                ImGui.Text($"Auto {value:N0}");
+                Widgets.Number($"Auto {value:N0}");
                 Tip($"{reason}\n{(ceiling ? "" : "Budget: that ceiling for the units still wanted, tax included. ")}" +
                     $"Worked out {Ago(at!.Value)}; a run works it out again if older than 20 minutes." +
                     ((ceiling ? item.MaxUnitPrice : item.MaxSpend) > 0 ? " Your typed cap applies." : ""));
                 break;
             case (null, var reason):
-                using (ImRaii.PushColor(ImGuiCol.Text, Theme.AccentText)) ImGui.Text("Auto: none");
+                using (ImRaii.PushColor(ImGuiCol.Text, Theme.AccentText)) Widgets.Number("Auto: none");
                 Tip(reason + "\nThis entry buys nothing until there is more trade or you set your own limits.");
                 break;
         }
@@ -752,7 +908,6 @@ public sealed class BuyListTab(Plugin plugin)
     private const string LimitsFirst = "An imported entry with your own limits needs both a gil/unit ceiling and a " +
         "budget before it can be switched on (D-093). Tick Automatic limits instead, or set both below.";
 
-    /// <summary>Config reasons from Core, plus the item-sheet and combination checks <see cref="BuyRun"/> also makes.</summary>
     /// <summary>
     /// The Status column's pill (D-111): a short label coloured by what it means, with the full reason on hover.
     /// Switched off is quiet; needing limits is a warning; anything that blocks a run is red.
@@ -765,8 +920,11 @@ public sealed class BuyListTab(Plugin plugin)
         _ => (reason.Length > 28 ? reason[..28].TrimEnd() + "…" : reason.TrimEnd('.'), Tone.Danger),
     };
 
+    /// <summary>Config reasons from Core, plus the item-sheet and combination checks the run also makes.</summary>
     private string? Status(BuyingSettings settings, BuyItem item)
     {
+        if (item.Source == BuySource.CurrencyShop)
+            return CurrencyStatus(settings, item) is (_, Tone.Danger or Tone.Neutral, var why) ? why : null;
         if (BuyImport.NeedsLimits(settings, item))
             return item.Enabled
                 ? "Needs limits: switched on, but buys nothing until it has a ceiling and budget, or Automatic limits."
@@ -784,6 +942,10 @@ public sealed class BuyListTab(Plugin plugin)
     {
         0 => item.Enabled, 1 => item.KeepInStock, 2 => item.Name, 3 => item.Hq ? "HQ" : "NQ", 4 => item.Quantity,
         5 => Held(item),
+        6 when item.Source == BuySource.CurrencyShop => plugin.CurrencyShops.OfferOf(item)?.Costs?.FirstOrDefault()?.Amount ?? 0u,
+        7 when item.Source == BuySource.CurrencyShop => plugin.CurrencyShops.OfferOf(item)?.Costs?.FirstOrDefault() is { } first
+            ? (uint)Math.Min(plugin.CurrencyShops.Held(first.ItemId), uint.MaxValue) : 0u,
+        8 when item.Source == BuySource.CurrencyShop => CurrencyStatus(settings, item).Label,
         6 => item.Limits == LimitMode.Manual ? item.MaxUnitPrice : AutoValue(item, true)?.Value ?? 0u,
         7 => item.Limits == LimitMode.Manual ? item.MaxSpend : AutoValue(item, false)?.Value ?? 0u,
         8 => Status(settings, item) ?? (Effective(item).Unlimited ? "Estinien mode" : "Ready"), _ => item.Name,
@@ -791,11 +953,12 @@ public sealed class BuyListTab(Plugin plugin)
 
     private void DrawEditor(BuyingSettings settings, BuyItem item)
     {
-        ImGui.Text($"Editing: {item.Name} (#{item.ItemId})");
+        Widgets.ItemIcon(plugin, item.ItemId, item.Hq);
+        ImGui.TextUnformatted(item.Name);
         ImGui.SameLine();
-        if (ImGui.SmallButton("Close")) selectedId = null;
-        ImGui.SameLine();
-        if (Theme.DangerSmallButton("Remove"))
+        ImGui.TextDisabled($"#{item.ItemId}");
+        if (Widgets.EditorButtons("Remove", out var remove)) selectedId = null;
+        if (remove)
         {
             settings.Items.Remove(item);
             plugin.Decisions.Record("RemoveItem", "Removed", "Removed from buy list by user.", item.Name);
@@ -804,10 +967,12 @@ public sealed class BuyListTab(Plugin plugin)
             return;
         }
 
-        var changed = false;
-        const float w = 140;
+        if (item.Source == BuySource.CurrencyShop) { DrawCurrencyEditor(settings, item); return; }
 
-        using (var t = ImRaii.Table("##buyEditor", 3, ImGuiTableFlags.SizingStretchProp))
+        var changed = false;
+        var w = Widgets.Px(140);
+
+        using (var t = ImRaii.Table("##buyEditor", Widgets.EditorColumns, ImGuiTableFlags.SizingStretchProp))
         {
             if (!t.Success) return;
 
@@ -885,7 +1050,8 @@ public sealed class BuyListTab(Plugin plugin)
             }
         }
 
-        if (Status(settings, item) is { } skip && item.Enabled) ImGui.TextWrapped($"! {skip}");
+        if (Status(settings, item) is { } skip && item.Enabled)
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.Danger)) ImGui.TextWrapped(skip);
         else if (Effective(item).Unlimited && item.Enabled)
         {
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning)) ImGui.TextWrapped(EstinienLead);
@@ -893,12 +1059,232 @@ public sealed class BuyListTab(Plugin plugin)
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Danger)) ImGui.TextWrapped(EstinienTail);
             using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(EstinienBudget(settings));
         }
-        ImGui.TextDisabled(item.AllowOvershoot
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted)) ImGui.TextWrapped(item.AllowOvershoot
             ? "Whole stacks, overshoot allowed: a larger stack may be taken once no fitting one is left, within the " +
               "per-unit ceiling, both budgets and your free bag slots."
             : "Whole stacks only: a listing is bought only if its full stack fits the quantity, the per-unit ceiling, " +
               "both budgets and your free bag slots.");
 
+        if (changed) plugin.MarkDirty();
+    }
+
+    // ---------------------------------------------------------------- currency-shop entries (M20a, D-125)
+
+    private bool searchedWithShops;
+
+    /// <param name="Gil">What NPCs ask in gil, or null when none sells the item for gil.</param>
+    /// <param name="Nearest">The gil vendor that is easiest to reach, when one can be reached at all.</param>
+    private sealed record VendorPicker(ItemInfo Item, IReadOnlyList<ShopOffer> Offers, uint? Gil, VendorOffer? Nearest);
+    private VendorPicker? offerPick;
+
+    private const string HowItIsBought = "\n\nBought from the NPC only when you press Approve in the Currency shops panel. " +
+        "Price scans and market runs leave this entry alone.";
+
+    private string CostText(IReadOnlyList<CurrencyAmount> costs, bool shortNames) => string.Join(" + ", costs.Select(c =>
+        $"{c.Amount:N0} {(shortNames ? plugin.CurrencyShops.ShortName(c.ItemId) : plugin.CurrencyShops.CurrencyName(c.ItemId))}"));
+
+    private static string NpcText(ShopOffer offer) => offer.Npcs.Count == 0 ? "no NPC known"
+        : string.Join("; ", offer.Npcs.Take(4).Select(n => n.Name + (n.Places.Count == 0 ? " (position not known yet)"
+            : $" ({string.Join(", ", n.Places.Select(p => p.Zone + (p.HasAetheryte ? "" : ", no aetheryte")))})"))) +
+          (offer.Npcs.Count > 4 ? $"; and {offer.Npcs.Count - 4} more" : "");
+
+    private string OfferLine(ShopOffer offer) =>
+        (offer.Costs is { } costs ? CostText(costs, false) : "not supported") +
+        $" for {offer.Entry.ReceiveCount:N0}{(offer.Entry.Hq ? " HQ" : "")} — {offer.Entry.ShopName} — {NpcText(offer)}";
+
+    /// <summary>
+    /// Every way NPCs sell the item, gil first (D-134). The player chooses, never the plugin, and always sees the cost
+    /// before an entry is added.
+    /// </summary>
+    private void DrawOfferPick(BuyingSettings settings, VendorPicker pick)
+    {
+        var (info, offers, gil, nearest) = pick;
+        Widgets.ItemIcon(plugin, info.Id);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted($"{info.Name}: sold by NPCs. Choose one:");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Cancel")) { offerPick = null; return; }
+        using var child = ImRaii.Child("##buyOfferPick",
+            new Vector2(0, Math.Min(offers.Count + (gil != null ? 1 : 0), 6) * ImGui.GetFrameHeightWithSpacing() + 4), true);
+        if (!child.Success) return;
+        if (gil is { } price)
+        {
+            var places = plugin.Vendors.OffersFor(info.Id);
+            var where = nearest != null ? $"{nearest.NpcName} ({nearest.Place.Zone})" +
+                    (places.Count > 1 ? $", easiest to reach of {places.Count}" : "")
+                : places.Count > 0 ? $"{places[0].NpcName} ({places[0].Place.Zone}), not reachable by teleport"
+                : "an NPC whose position is not known yet";
+            using (ImRaii.Disabled(!info.IsMarketable))
+                if (ImGui.Selectable($"{price:N0} gil each — {where}")) { AddMarketEntry(settings, info); return; }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip((places.Count > 0 ? VendorList(places) + "\n\n" : "") + (!info.IsMarketable
+                    ? "It is not sold on the market board, so buy it from the NPC yourself."
+                    : plugin.Settings.Buying.VendorItemsOnMarket
+                        ? "Adds a normal entry. Settings > Buying lets runs buy vendor items on the market board."
+                        : "Adds a normal entry. Shop compares this price with the market board: when the NPC is cheaper it says " +
+                          "so, and you buy it there yourself."));
+        }
+        for (var i = 0; i < offers.Count; i++)
+        {
+            using var id = ImRaii.PushId(i);
+            if (ImGui.Selectable(OfferLine(offers[i]))) { AddCurrencyEntry(settings, info, offers[i]); return; }
+            if (offers[i].Unsupported is { } why) Tip(why);
+        }
+    }
+
+    private void AddCurrencyEntry(BuyingSettings settings, ItemInfo info, ShopOffer offer)
+    {
+        var entry = offer.Entry;
+        var existing = settings.Items.FirstOrDefault(i => i.Source == BuySource.CurrencyShop && i.ItemId == info.Id &&
+            i.ShopId == entry.ShopId && i.ShopEntry == entry.Index && settings.GroupOf(i)?.Id == addTarget);
+        if (existing == null)
+        {
+            // Automatic limits is only the neutral setting here: gil limits do not apply to a currency entry at all.
+            existing = new BuyItem { ItemId = info.Id, Name = info.Name, Hq = entry.Hq, GroupId = addTarget,
+                Source = BuySource.CurrencyShop, ShopId = entry.ShopId, ShopEntry = entry.Index, Limits = LimitMode.Auto };
+            settings.Items.Add(existing);
+            plugin.Decisions.Record("BuyItem", "Added from a currency shop", OfferLine(offer), info.Name);
+            plugin.MarkDirty();
+        }
+        selectedId = existing.Id;
+        selectedGroupId = null;
+        offerPick = null;
+        search = lastSearch = string.Empty;
+        results = [];
+    }
+
+    private int CurrencyUnitsWanted(BuyItem item) =>
+        item.KeepInStock ? (int)Math.Clamp(item.Quantity - Held(item), 0, int.MaxValue) : item.Quantity;
+
+    private CurrencyNeed? Need(BuyItem item, ShopOffer offer) => offer.Costs is { } costs
+        ? CurrencyNeed.For(CurrencyUnitsWanted(item), offer.Entry.ReceiveCount, costs, plugin.CurrencyShops.Held) : null;
+
+    private void CurrencyTag(BuyItem item)
+    {
+        ImGui.SameLine();
+        var offer = plugin.CurrencyShops.OfferOf(item);
+        ImGui.TextDisabled(offer?.Npcs.FirstOrDefault()?.Name ?? "currency shop");
+        if (!ImGui.IsItemHovered()) return;
+        ImGui.SetTooltip(offer == null ? "A currency-shop entry. " + plugin.CurrencyShops.Status
+            : $"From a currency shop: {offer.Entry.ShopName}.\n{NpcText(offer)}");
+    }
+
+    private void CostCell(BuyItem item)
+    {
+        var offer = plugin.CurrencyShops.OfferOf(item);
+        if (offer?.Costs is not { } costs) { Widgets.Right("—"); ImGui.TextDisabled("—"); return; }
+        Widgets.Number(CostText([costs[0]], true) + (costs.Count > 1 ? $" +{costs.Count - 1}" : ""));
+        Tip($"One exchange costs {CostText(costs, false)} and gives {offer.Entry.ReceiveCount:N0}.\n" +
+            "For a currency-shop entry this column shows the currency cost, not gil." +
+            (offer.UsesScripIndex ? "\nThe scrip named here is not confirmed against a shop window yet." : ""));
+    }
+
+    private void HeldCell(BuyItem item)
+    {
+        var shops = plugin.CurrencyShops;
+        if (shops.OfferOf(item)?.Costs is not { } costs) { Widgets.Right("—"); ImGui.TextDisabled("—"); return; }
+        var limit = shops.Limit(costs[0].ItemId);
+        Widgets.Number($"{shops.Held(costs[0].ItemId):N0}" + (limit > 0 ? $" / {limit:N0}" : ""));
+        Tip(string.Join("\n", costs.Select(c => $"{shops.CurrencyName(c.ItemId)}: you hold {shops.Held(c.ItemId):N0}" +
+                (shops.Limit(c.ItemId) is var max and > 0 ? $" of at most {max:N0}" : ""))) +
+            "\nFor a currency-shop entry this column shows what you hold, not a gil budget.");
+    }
+
+    /// <summary>
+    /// The pill for a currency-shop entry. Danger and Neutral mean the entry cannot be bought as it is, and are what
+    /// <see cref="Status"/> reports; Warning and Success describe an entry that is in order.
+    /// </summary>
+    private (string Label, Tone Tone, string Why) CurrencyStatus(BuyingSettings settings, BuyItem item)
+    {
+        if (!item.Enabled) return ("Off", Tone.Neutral, "Disabled.");
+        if (item.SkipReason() is { } reason) return StatusPill(reason) is var (label, tone) ? (label, tone, reason) : default;
+        if (settings.GroupOf(item) is { Enabled: false } group) return ("Group off", Tone.Neutral, $"Group \"{group.Name}\" is off.");
+        var shops = plugin.CurrencyShops;
+        _ = shops.Index; // starts the background read the first time a currency entry is shown
+        if (!shops.Ready) return ("Loading", Tone.Neutral, shops.Status);
+        if (shops.OfferOf(item) is not { } offer)
+            return ("Exchange gone", Tone.Danger, "The exchange this entry chose is no longer in the game data, or its shop now " +
+                "has more than one for this item. Remove the entry and add it again.");
+        if (offer.Costs is not { } costs) return ("Not supported", Tone.Danger, offer.Unsupported ?? "This exchange is not supported.");
+        if (shops.Locked(offer.Entry) is { } locked) return ("Locked", Tone.Danger, locked);
+        var note = (shops.AchievementNote(offer.Entry) is { } achievement ? "\n" + achievement : "") +
+                   (offer.UsesScripIndex ? "\nThe scrip named here is not confirmed against a shop window yet." : "");
+        var need = Need(item, offer)!;
+        var cost = $"One exchange: {CostText(costs, false)} for {offer.Entry.ReceiveCount:N0}.";
+        if (need.Exchanges == 0)
+            return ("Stocked", Tone.Success, $"You hold {Held(item):N0} of the {item.Quantity:N0} to keep; nothing is needed. {cost}{note}");
+        var total = $"{need.Exchanges:N0} exchange(s) need {CostText(need.Total, false)}.";
+        if (offer.Npcs.All(n => n.Places.Count == 0))
+            return ("NPC position?", Tone.Warning, $"{total} {cost}\nNo position is known for {NpcText(offer)}. Walk near the NPC " +
+                $"once and I remember where it stands.{note}");
+        if (need.Short.Count > 0)
+            return ($"Short {need.Short[0].Amount:N0} {shops.ShortName(need.Short[0].ItemId)}", Tone.Warning,
+                $"{total} You are short of {CostText(need.Short, false)}; what you hold covers {need.Affordable:N0} exchange(s). {cost}{note}");
+        return ("Enough", Tone.Success, $"{total} You hold enough. {cost}{note}");
+    }
+
+    private void DrawCurrencyEditor(BuyingSettings settings, BuyItem item)
+    {
+        var changed = false;
+        var w = Widgets.Px(140);
+        var shops = plugin.CurrencyShops;
+        var offer = shops.OfferOf(item);
+        using (var t = ImRaii.Table("##buyCurrencyEditor", Widgets.EditorColumns, ImGuiTableFlags.SizingStretchProp))
+        {
+            if (!t.Success) return;
+            ImGui.TableNextColumn();
+            var enabled = item.Enabled;
+            if (ImGui.Checkbox("Enabled", ref enabled)) { item.Enabled = enabled; changed = true; }
+            var keep = item.KeepInStock;
+            if (ImGui.Checkbox("Keep in stock", ref keep)) { item.KeepInStock = keep; changed = true; }
+            Tip("On: Qty. is a level to hold and only the shortfall is needed. Off: that many are needed every run.");
+
+            ImGui.TableNextColumn();
+            ImGui.SetNextItemWidth(w);
+            changed |= Widgets.Int(item.KeepInStock ? "Stock level to keep" : "Quantity", item.Quantity, v => item.Quantity = v, 1, 9999);
+            ImGui.SetNextItemWidth(w);
+            using (var combo = ImRaii.Combo("Group", GroupName(settings, item.GroupId)))
+            {
+                if (combo.Success)
+                {
+                    if (ImGui.Selectable("Ungrouped", settings.GroupOf(item) == null)) { item.GroupId = null; changed = true; }
+                    foreach (var g in settings.Groups.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase))
+                    {
+                        using var gid = ImRaii.PushId(g.Id.ToString());
+                        if (ImGui.Selectable(g.Name, item.GroupId == g.Id)) { item.GroupId = g.Id; changed = true; }
+                    }
+                }
+            }
+
+            ImGui.TableNextColumn();
+            // The item may be had from other shops or for other currencies: changing is the player's choice.
+            var others = shops.OffersFor(item.ItemId).Where(o => o.Entry.Hq == item.Hq).ToList();
+            ImGui.SetNextItemWidth(w * 2);
+            using (ImRaii.Disabled(others.Count < 2))
+            using (var combo = ImRaii.Combo("Exchange", offer?.Costs is { } now ? CostText(now, true) : "—"))
+            {
+                if (combo.Success)
+                    for (var i = 0; i < others.Count; i++)
+                    {
+                        using var oid = ImRaii.PushId(i);
+                        var entry = others[i].Entry;
+                        if (!ImGui.Selectable(OfferLine(others[i]), entry.ShopId == item.ShopId && entry.Index == item.ShopEntry)) continue;
+                        item.ShopId = entry.ShopId; item.ShopEntry = entry.Index; changed = true;
+                        plugin.Decisions.Record("BuyItem", "Exchange changed", OfferLine(others[i]), item.Name);
+                    }
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(others.Count < 2 ? "Only one currency exchange gives this item."
+                    : "Which shop and currency this entry uses.");
+        }
+
+        var (label, tone, why) = CurrencyStatus(settings, item);
+        using (ImRaii.PushColor(ImGuiCol.Text, tone == Tone.Danger ? Theme.Danger : tone == Tone.Warning ? Theme.Warning : Theme.Muted))
+            ImGui.TextWrapped($"{label}: {why}");
+        if (offer != null) ImGui.TextWrapped($"Shop: {offer.Entry.ShopName}. NPC: {NpcText(offer)}.");
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted))
+            ImGui.TextWrapped("Currency-shop entry: bought from the NPC only when you press Approve in the Currency shops " +
+                "panel. Price scans and market runs leave it alone.");
         if (changed) plugin.MarkDirty();
     }
 }

@@ -165,7 +165,7 @@ public class PricingTests
         var item = Item(); var settings = new SellingSettings(); var market = Market();
         switch (failure)
         {
-            case "floor": item.MinPrice = null; break;
+            case "floor": item.MinPrice = null; settings.AutomaticMinPrice = false; break; // D-122: off keeps the old rule
             case "disabled": item.Enabled = false; break;
             case "limits": item.MaxPrice = 0; break;
             case "quality": item.Quality = ItemQuality.HqOnly; break;

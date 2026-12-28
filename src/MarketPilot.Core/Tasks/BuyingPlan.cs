@@ -8,7 +8,7 @@ public sealed record BuyListing(ulong ListingId, ulong RetainerId, uint ItemId, 
     public ulong Total => (ulong)Quantity * UnitPrice + Tax;
 }
 
-/// <summary>Run ledger reserves spend before submission and never refunds an uncertain purchase.</summary>
+/// <summary>Run ledger reserves spend before submission and never hands back an uncertain purchase.</summary>
 public sealed class BuyingPlan(uint budget)
 {
     public ulong Spent { get; private set; }
@@ -169,8 +169,28 @@ public sealed class BuyingPlan(uint budget)
         if (!Eligible(item, listing, gil, freeSlots, remaining ?? RemainingThisRun(item)))
             throw new InvalidOperationException("Purchase no longer meets limits.");
         var prior = bought.GetValueOrDefault(item.Id);
+        var overrunBefore = Overrun;
         if (Spent + listing.Total > budget) Overrun = Spent + listing.Total - budget;
         submitted.Add(listing.ListingId); Spent += listing.Total;
         bought[item.Id] = (prior.Quantity + listing.Quantity, prior.Spent + listing.Total);
+        last = (item.Id, listing, overrunBefore);
+    }
+
+    private (Guid Item, BuyListing Listing, ulong OverrunBefore)? last;
+
+    /// <summary>
+    /// Hands back the latest reservation, only for a purchase the game itself refused and that changed neither bags nor
+    /// gil (<see cref="PurchaseVerdict.Refused"/>, D-131). The listing stays marked as tried, so it is not chosen again.
+    /// An unknown outcome is never handed back.
+    /// </summary>
+    public void ReleaseRefused(BuyItem item, BuyListing listing)
+    {
+        if (last is not { } made || made.Item != item.Id || made.Listing != listing)
+            throw new InvalidOperationException("Only the latest reservation can be handed back.");
+        var prior = bought[item.Id];
+        bought[item.Id] = (prior.Quantity - listing.Quantity, prior.Spent - listing.Total);
+        Spent -= listing.Total;
+        Overrun = made.OverrunBefore;
+        last = null;
     }
 }

@@ -84,10 +84,11 @@ public class BuyGroupTests
         Assert.All(merged, m => Assert.Single(m.Sources));
     }
 
-    [Fact] public void Merge_CombinedQuantityOutOfRangeIsReportedBySkipReason()
+    [Fact] public void Merge_CombinedQuantityOutOfRangeNamesTheTotal()
     {
         var m = Assert.Single(BuyEntries.Merge(new BuyingSettings { Items = [Ore(quantity: 6000), Ore(quantity: 6000)] }));
-        Assert.NotNull(m.Item.SkipReason());
+        Assert.Contains($"{12_000:N0}", m.Conflict);
+        Assert.Null(Assert.Single(BuyEntries.Merge(new BuyingSettings { Items = [Ore(quantity: 6000), Ore(quantity: 3999)] })).Conflict);
     }
 
     [Fact] public void Settings_OldFilesLoadUngrouped_AndGroupsRoundTrip()

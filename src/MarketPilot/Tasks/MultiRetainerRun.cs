@@ -13,7 +13,7 @@ public sealed class MultiRetainerRun
     private readonly RetainerNavigation navigation;
     private readonly TaskRunner runner;
     private ulong character;
-    private string config = "";
+    private readonly SettingsGuard settingsGuard;
     private DateTimeOffset? nextRun;
     private bool wasRunning;
     private bool externalHandoff;
@@ -26,13 +26,14 @@ public sealed class MultiRetainerRun
     public MultiRetainerRun(Plugin plugin)
     {
         this.plugin = plugin; runner = new(plugin.Halt); navigation = new(plugin);
+        settingsGuard = new(Config, () => plugin.SettingsRevision);
         runner.Changed += status => plugin.Decisions.Record("Retainers", status, "Sequential run; stop/restart on uncertain state.");
     }
     private string Config() => JsonSerializer.Serialize(plugin.Settings);
 
     public void Start(bool fromAutoRetainer = false)
     {
-        if (Running || plugin.Selling.Running || plugin.Buying.Running || plugin.Halt.IsHalted) return;
+        if (Running || plugin.Selling.Running || plugin.Buying.Running || plugin.CurrencyRuns.Running || plugin.Halt.IsHalted) return;
         try
         {
             if (plugin.Buying.CleanupPending) throw new InvalidOperationException("Resolve travel cleanup before selling.");
@@ -41,7 +42,7 @@ public sealed class MultiRetainerRun
             if (!plugin.Settings.Selling.SellingEnabled || plugin.CurrentCharacter == null)
                 throw new InvalidOperationException("Log in and enable Selling first.");
             var roster = navigation.Roster();
-            character = plugin.CurrentCharacter.Value.ContentId; config = Config(); sessionToken = plugin.Halt.Token;
+            character = plugin.CurrentCharacter.Value.ContentId; settingsGuard.Begin(); sessionToken = plugin.Halt.Token;
             externalHandoff = fromAutoRetainer;
             var steps = new List<RunStep>();
             // Listing caps/own-price protection need every retainer's listings. Reuse recent matching session
@@ -62,7 +63,7 @@ public sealed class MultiRetainerRun
     /// </summary>
     public void StartAutoRetainerVisit(string name)
     {
-        if (Running || plugin.Selling.Running || plugin.Buying.Running || plugin.Halt.IsHalted)
+        if (Running || plugin.Selling.Running || plugin.Buying.Running || plugin.CurrencyRuns.Running || plugin.Halt.IsHalted)
             throw new InvalidOperationException("AutoTataru is busy or halted.");
         if (!plugin.Settings.Selling.SellingEnabled || plugin.CurrentCharacter == null)
             throw new InvalidOperationException("Log in and enable Selling first.");
@@ -70,7 +71,7 @@ public sealed class MultiRetainerRun
         var match = roster.Where(r => r.Name == name).ToArray();
         if (match.Length != 1) throw new InvalidOperationException($"{name} is not exactly one available retainer.");
         var retainer = match[0];
-        character = plugin.CurrentCharacter.Value.ContentId; config = Config(); sessionToken = plugin.Halt.Token;
+        character = plugin.CurrentCharacter.Value.ContentId; settingsGuard.Begin(); sessionToken = plugin.Halt.Token;
         externalHandoff = true;
         // A single-retainer turn lasts minutes, so a 5-minute validity margin suffices (full passes keep 15).
         var stale = navigation.StaleSnapshot(roster.Where(r => r.Id != retainer.Id).ToArray(), marginMinutes: 5);
@@ -120,7 +121,9 @@ public sealed class MultiRetainerRun
                 if (plugin.Selling.Running) return StepResult.Wait;
                 if (plugin.Selling.Status != "Complete") throw new InvalidOperationException("Retainer run stopped: " + plugin.Selling.Status);
                 return StepResult.Done;
-            }, TimeSpan.FromMinutes(15)));
+                // A backstop only (D-121): every step of the retainer's own run has its limit, and a long Sell List took
+                // more than the 15 minutes this step once allowed. A stopped or failed run still fails here at once.
+            }, TimeSpan.FromHours(2)));
         }
         var closeSent = false;
         steps.Add(new($"Close market: {retainer.Name}", () =>
@@ -144,7 +147,7 @@ public sealed class MultiRetainerRun
 
     private void Guard()
     {
-        if (plugin.CurrentCharacter?.ContentId != character || Config() != config || !plugin.Settings.Selling.SellingEnabled)
+        if (plugin.CurrentCharacter?.ContentId != character || settingsGuard.Changed() || !plugin.Settings.Selling.SellingEnabled)
             throw new InvalidOperationException("Character or settings changed; restart explicitly.");
     }
 

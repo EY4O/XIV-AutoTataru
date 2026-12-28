@@ -62,7 +62,7 @@ public sealed class TeamcraftImportWindow : ThemedWindow
         }
         else
         {
-            ImGui.SetNextItemWidth(260);
+            ImGui.SetNextItemWidth(Widgets.Px(260));
             ImGui.InputTextWithHint("Group name##tcName", "e.g. Grade 8 tinctures", ref groupName, 64);
         }
 
@@ -126,16 +126,16 @@ public sealed class TeamcraftImportWindow : ThemedWindow
 
     private void DrawPreview(Dictionary<uint, ImportChange> byItem)
     {
-        using var table = ImRaii.Table("##tcRows", 6, ImGuiTableFlags.RowBg | ImGuiTableFlags.Borders |
+        using var table = ImRaii.Table("##tcItems", 6, ImGuiTableFlags.RowBg | Widgets.TableLines |
             ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp);
         if (!table.Success) return;
         ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("Import", ImGuiTableColumnFlags.WidthFixed, 48);
+        ImGui.TableSetupColumn("Import", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(58));
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("Qty.", ImGuiTableColumnFlags.WidthFixed, 56);
-        ImGui.TableSetupColumn("Panel", ImGuiTableColumnFlags.WidthFixed, 110);
-        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 110);
-        ImGui.TableSetupColumn("Change", ImGuiTableColumnFlags.WidthFixed, 110);
+        ImGui.TableSetupColumn("Qty.", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(60));
+        ImGui.TableSetupColumn("Panel", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(110));
+        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(130));
+        ImGui.TableSetupColumn("Change", ImGuiTableColumnFlags.WidthFixed, Widgets.Px(110));
         ImGui.TableHeadersRow();
         for (var i = 0; i < rows.Count; i++)
         {
@@ -148,21 +148,23 @@ public sealed class TeamcraftImportWindow : ThemedWindow
                 var on = picks.Contains(i);
                 if (ImGui.Checkbox("##pick", ref on)) { if (on) picks.Add(i); else picks.Remove(i); }
             }
-            ImGui.TableNextColumn(); ImGui.Text(row.Name);
-            ImGui.TableNextColumn(); ImGui.Text(row.Quantity.ToString("N0"));
+            ImGui.TableNextColumn();
+            if (row.ItemId != 0) Widgets.ItemIcon(plugin, row.ItemId);
+            ImGui.TextUnformatted(row.Name);
+            ImGui.TableNextColumn(); Widgets.Number(row.Quantity.ToString("N0"));
             ImGui.TableNextColumn(); ImGui.TextDisabled(row.Section ?? "—");
             ImGui.TableNextColumn();
-            var (label, colour, tip) = row.Status switch
+            var (label, tone, tip) = row.Status switch
             {
-                ImportStatus.Ready => ("Raw material", Theme.Success, "Has no recipe: ticked by default."),
-                ImportStatus.Craftable => ("Craftable", Theme.Muted,
+                ImportStatus.Ready => ("Raw material", Tone.Success, "Has no recipe: ticked by default."),
+                ImportStatus.Craftable => ("Craftable", Tone.Neutral,
                     "Has a recipe, so it is left unticked: you would normally craft it. Tick it to buy it instead."),
-                ImportStatus.NotMarketable => ("Not marketable", Theme.Danger, "Cannot be bought on the market board."),
-                ImportStatus.TooMany => ("Over 9,999", Theme.Danger, "A Buy List entry holds at most 9,999."),
-                _ => ("Unknown name", Theme.Danger,
+                ImportStatus.NotMarketable => ("Not marketable", Tone.Danger, "Cannot be bought on the market board."),
+                ImportStatus.TooMany => ("Over 9,999", Tone.Danger, "A Buy List entry holds at most 9,999."),
+                _ => ("Unknown name", Tone.Danger,
                     "No item has exactly this English name. Teamcraft set to another language will not match."),
             };
-            using (ImRaii.PushColor(ImGuiCol.Text, colour)) ImGui.Text(label);
+            Theme.Pill(label, tone);
             Tip(tip);
             ImGui.TableNextColumn();
             if (!picks.Contains(i) || !byItem.TryGetValue(row.ItemId, out var change)) { ImGui.TextDisabled("—"); continue; }

@@ -28,7 +28,7 @@ public static class PricingEngine
             settings.HistorySampleSize, settings.DontUndercutOwnListings, ownRetainerIds?.ToArray(),
             market.Data.Listings?.ToArray() ?? [], market.Data.RecentHistory?.ToArray() ?? []);
         PricingResult Skip(string reason) => new(null, reason, inputs);
-        if (item.SkipReason() is { } skip) return Skip(skip);
+        if (item.SkipReason(settings.AutomaticMinPrice) is { } skip) return Skip(skip);
         if (settings.HistorySampleSize is < 3 or > 200 ||
             strategy is not (PricingStrategy.HistoryBand or PricingStrategy.IgnoreBulk) ||
             !Enum.IsDefined(undercut.Mode) || undercut.Validate().Any()) return Skip("Invalid pricing settings.");
@@ -51,10 +51,15 @@ public static class PricingEngine
             ? price - (undercut.Mode == UndercutMode.Percent ? price * undercut.Amount / 100 : undercut.Amount)
             : median;
         var bandPrice = Math.Clamp(target, low, high);
-        var chosen = (uint)Math.Clamp(decimal.Floor(bandPrice), item.MinPrice!.Value, item.MaxPrice ?? uint.MaxValue);
+        // No typed minimum (D-122): this suggestion's floor is the band's lower bound. Selling itself takes its floor
+        // from the live comparison (LiveSellingPrice), never from here.
+        var floor = item.MinPrice ?? (uint)Math.Min(decimal.Ceiling(low), uint.MaxValue);
+        if (item.MaxPrice is { } max && floor > max) return Skip("The automatic minimum is above the maximum price.");
+        var chosen = (uint)Math.Clamp(decimal.Floor(bandPrice), floor, item.MaxPrice ?? uint.MaxValue);
         var reason = $"{strategy}: {(lowest.HasValue ? $"lowest {lowest}, undercut {undercut}" : "no competing listings; use median")}; " +
             $"{sales.Length} sales, median {median:0.##}, MAD {mad:0.##}, band [{low:0.##}, {high:0.##}]; " +
-            $"target {target:0.##}, floor {item.MinPrice}, ceiling {item.MaxPrice?.ToString() ?? "none"}; {chosen} gil/unit.";
+            $"target {target:0.##}, floor {floor}{(item.MinPrice == null ? " (automatic)" : "")}, " +
+            $"ceiling {item.MaxPrice?.ToString() ?? "none"}; {chosen} gil/unit.";
         if (settings.DontUndercutOwnListings && ownRetainerIds == null)
             reason += " Own retainers unavailable; ownership filter not applied (debug only).";
         return new(chosen, reason, inputs, median, mad, low, high, lowest, target);

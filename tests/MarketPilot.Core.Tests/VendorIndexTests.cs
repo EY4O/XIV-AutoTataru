@@ -39,6 +39,7 @@ public class VendorIndexTests
         Assert.Empty(index.For(4567));
         Assert.True(index.QuestOnly(4567));
         Assert.False(index.QuestOnly(12888));
+        Assert.Null(index.GilPrice(4567)); // behind a quest: no price is shown for it
         Assert.Empty(index.For(999)); // shop 999 does not exist; shop 400 has no NPC
     }
 
@@ -49,6 +50,8 @@ public class VendorIndexTests
         Assert.True(index.LocationUnknown(5111)); // only Ghost (3) sells it, and Ghost has no placement
         Assert.False(index.LocationUnknown(777));
         Assert.Single(index.For(777));
+        Assert.Equal(1u, index.GilPrice(5111)); // the price is known even while the place is not
+        Assert.Null(index.GilPrice(42));
         Assert.Contains(3u, index.Npcs); // unplaced sellers are still worth learning
     }
 

@@ -29,7 +29,7 @@ public sealed class SellRun : IDisposable
     private string home = ""; // the home world, where every price is taken (M15)
     private ulong retainer;
     private string? retainerName;
-    private string config = "";
+    private readonly SettingsGuard settingsGuard;
     private SellAction? action;
     private DateTimeOffset actionAt;
     private int operations;
@@ -40,6 +40,7 @@ public sealed class SellRun : IDisposable
     {
         this.plugin = plugin; this.pricing = pricing; game = new(plugin); runner = new(plugin.Halt);
         comparison = new(plugin);
+        settingsGuard = new(Config, () => plugin.SettingsRevision);
         runner.Changed += status => plugin.Decisions.Record("Sell run", status, "Single-retainer run; no automatic retry of submitted actions.",
             retainer: retainerName);
     }
@@ -49,7 +50,7 @@ public sealed class SellRun : IDisposable
 
     public void Start(bool fromAutoRetainer = false)
     {
-        if (Running || plugin.Buying.Running || plugin.Halt.IsHalted) return;
+        if (Running || plugin.Buying.Running || plugin.CurrencyRuns.Running || plugin.Halt.IsHalted) return;
         try
         {
             if (plugin.Buying.CleanupPending) throw new InvalidOperationException("Resolve travel cleanup before selling.");
@@ -59,25 +60,38 @@ public sealed class SellRun : IDisposable
             if (plugin.Settings.Selling.Validate().Count != 0) throw new InvalidOperationException("Fix invalid Selling settings first.");
             var state = game.Read();
             if (20 - state.Current.Length < plugin.Settings.Selling.MinFreeSlots) throw new InvalidOperationException("Retainer does not meet minimum free slots.");
-            character = plugin.CurrentCharacter!.Value.ContentId; retainer = state.RetainerId; retainerName = state.Name; config = Config();
+            character = plugin.CurrentCharacter!.Value.ContentId; retainer = state.RetainerId; retainerName = state.Name; settingsGuard.Begin();
             home = Worlds.HomeName; // game.Read() has just confirmed the player is there
             markets.Clear(); liveQuotes.Clear(); comparison.Reset(); skipped.Clear(); repriceNotes.Clear(); listingNotes.Clear(); action = null; operations = 0; settlingSince = null; listingStage = 0;
             cancellation?.Dispose(); cancellation = CancellationTokenSource.CreateLinkedTokenSource(plugin.Halt.Token);
             var steps = new List<RunStep>();
-            foreach (var entry in plugin.Settings.EffectiveSellList(character).Where(i => i.SkipReason() == null && !i.Temporary))
+            // One item and quality at a time (D-121): compare, fetch the fallback, then list or reprice it, so its quote
+            // is seconds old when it is used. Comparing everything first let the first quotes, the highest-priority
+            // items', pass their five-minute life on a long Sell List.
+            var entries = plugin.Settings.EffectiveSellList(character);
+            foreach (var (id, hq, reason) in PassedOver.Report(game.PassedOverPieces(), state.Stock.Select(s => (s.ItemId, s.Hq)).ToHashSet()))
+                if (SellingPlan.Match(entries, id, hq) is { Enabled: true } entry)
+                    plugin.Decisions.Record("Sell", "Skipped", PassedOver.Explain(reason, hq), entry.ItemName, state.Name);
+            var unsellable = new List<(uint, bool)>();
+            foreach (var entry in entries)
             foreach (var hq in new[] { false, true })
             {
-                if (SellingPlan.Match(plugin.Settings.EffectiveSellList(character), entry.ItemId, hq) != entry) continue;
+                if (SellingPlan.Match(entries, entry.ItemId, hq) != entry) continue;
                 var id = entry.ItemId; var quality = hq;
                 if (!state.Stock.Any(s => s.ItemId == id && s.Hq == quality) &&
                     !state.Current.Any(l => l.ItemId == id && l.Hq == quality)) continue;
+                // Disabled, invalid, temporary, or no minimum with the automatic one off (D-122): nothing to compare,
+                // only a reason to log at the end.
+                if (entry.SkipReason(plugin.Settings.Selling.AutomaticMinPrice) != null || entry.Temporary)
+                { unsellable.Add((id, quality)); continue; }
                 var comparing = false;
                 steps.Add(new($"Compare {entry.ItemName} ({(hq ? "HQ" : "NQ")}) and history", () =>
                 {
                     Guard();
                     if (!comparing)
                     {
-                        var current = game.Read();
+                        // A comparison now follows a listing, where the listings can still be settling for a moment.
+                        if (ReadSettled() is not { } current) return StepResult.Wait;
                         if (current.RetainerId != retainer) throw new InvalidOperationException("Active retainer changed.");
                         comparison.Begin(id, quality, current); comparing = true;
                     }
@@ -96,19 +110,34 @@ public sealed class SellRun : IDisposable
                     catch (Exception ex) when (!cancellation.IsCancellationRequested)
                     { plugin.Decisions.Record("History", "Universalis unavailable", ex.Message, entry.ItemName); }
                     finally { fetch = null; }
+                    ShowFloor(entry, id, quality);
                     return StepResult.Done;
                 }, TimeSpan.FromSeconds(45)));
+                // The quote's own five-minute life ends this step: once it expires, the planner skips the item.
+                steps.Add(new($"List/reprice {entry.ItemName} ({(hq ? "HQ" : "NQ")})", () => PollActions((id, quality)),
+                    TimeSpan.FromMinutes(6)));
             }
-            steps.Add(new("List/reprice and verify", PollActions, TimeSpan.FromMinutes(10)));
+            // Held or listed entries that cannot sell still get their reason in the log, once each, as before.
+            if (unsellable.Count > 0)
+                steps.Add(new("Report entries that cannot sell", () =>
+                {
+                    Guard();
+                    if (game.InventoryBusy() || SellingGame.Visible("RetainerSell")) return StepResult.Wait;
+                    if (ReadSettled() is not { } current) return StepResult.Wait;
+                    if (current.RetainerId != retainer) throw new InvalidOperationException("Active retainer changed.");
+                    foreach (var key in unsellable) Plan(current, key);
+                    return StepResult.Done;
+                }, TimeSpan.FromSeconds(30)));
             runner.Start(steps);
         }
         catch (Exception ex) { plugin.Decisions.Record("Sell run", "Not started", ex.Message); Plugin.ChatGui.PrintError(ex.Message, "AutoTataru", null); }
     }
 
-    private void Guard()
+    /// <param name="listing">The step is about to list or reprice: compare the settings in full, not only when they moved.</param>
+    private void Guard(bool listing = false)
     {
         plugin.AutoRetainer.GuardSale();
-        if (plugin.CurrentCharacter?.ContentId != character || !plugin.Settings.Selling.SellingEnabled || Config() != config)
+        if (plugin.CurrentCharacter?.ContentId != character || !plugin.Settings.Selling.SellingEnabled || settingsGuard.Changed(listing))
             throw new InvalidOperationException("Character or selling configuration changed. Restart explicitly.");
     }
 
@@ -138,7 +167,79 @@ public sealed class SellRun : IDisposable
         plugin.MarkDirty();
     }
 
-    private StepResult PollActions()
+    /// <summary>
+    /// The retainer's state, or null while its listings settle: 130 ms after a listing, slots and MarketItemCount
+    /// briefly disagreed (18:59 live log). Bounded: after 15 seconds the settling error stops the run.
+    /// </summary>
+    private SellingState? ReadSettled()
+    {
+        try { var state = game.Read(); settlingSince = null; return state; }
+        catch (ListingsSettlingException ex) when ((settlingSince ??= DateTimeOffset.UtcNow) > DateTimeOffset.UtcNow.AddSeconds(-15))
+        {
+            if (settlingReason != ex.Message) { settlingReason = ex.Message; plugin.Decisions.Record("Sell", "Waiting", ex.Message); }
+            return null;
+        }
+    }
+
+    /// <summary>The next action for one item and quality, by the same planner call every step uses.</summary>
+    private SellAction? Plan(SellingState state, (uint ItemId, bool Hq) only) =>
+        SellingPlan.Next(plugin.Settings.EffectiveSellList(character), plugin.Settings.Selling, state.Stock,
+            state.Current, state.All, markets, home, state.OwnNames, DateTimeOffset.UtcNow, skipped,
+            (item, reason) =>
+            {
+                plugin.Decisions.Record("Sell", "Skipped", reason, item, state.Name);
+                if (reason.StartsWith(LiveSellingPrice.NeedsSales, StringComparison.Ordinal)) fewSales.Add(item);
+                else if (reason.StartsWith(LiveSellingPrice.NpcPaysMore, StringComparison.Ordinal)) npcPaysMore.Add(item);
+            }, liveQuotes, repriceNotes: repriceNotes, listingNotes: listingNotes, only: only, vendorSellPrice: VendorSell);
+
+    // What an NPC pays per item, read once per plugin session: the planner asks on every tick while it waits.
+    private readonly Dictionary<uint, uint> vendorSell = [];
+    private uint VendorSell(uint itemId) => vendorSell.TryGetValue(itemId, out var price) ? price
+        : vendorSell[itemId] = plugin.Items.Get(itemId)?.VendorSellPrice ?? 0;
+
+    /// <summary>
+    /// Display only (D-122): the floor this comparison gives an entry with no typed minimum, for the Sell List and the
+    /// Retainers tab. The planner works it out again, by the same calculation, when it lists or reprices.
+    /// </summary>
+    private void ShowFloor(MarketPilot.Core.Config.SellItem entry, uint id, bool hq)
+    {
+        if (entry.MinPrice != null || !liveQuotes.TryGetValue((id, hq), out var quote)) return;
+        var result = LiveSellingPrice.Calculate(entry, plugin.Settings.Selling, hq, quote, markets.GetValueOrDefault((id, hq)),
+            home, DateTimeOffset.UtcNow, VendorSell(id));
+        plugin.AutoFloors.Record(id, hq, result.Floor, result.Floor != null ? result.FloorSource! : result.Reason);
+    }
+
+    // Items passed over for want of an automatic minimum (D-122), gathered for one chat line: most players do not
+    // keep the log open, and "it did not sell" needs an answer they can see (as D-094 does for buying).
+    private readonly SortedSet<string> fewSales = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SortedSet<string> npcPaysMore = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> told = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// One line when selling ends: after a lone run, or after the last retainer of a Sell All. An item is named again
+    /// only after an hour, so AutoRetainer's retainer turns, which each see the same bags, do not repeat it.
+    /// </summary>
+    private void TellAutomaticMinimums()
+    {
+        if (fewSales.Count + npcPaysMore.Count == 0) return;
+        var now = DateTimeOffset.UtcNow;
+        string[] New(SortedSet<string> names) =>
+            names.Where(n => !told.TryGetValue(n, out var at) || now - at > TimeSpan.FromHours(1)).ToArray();
+        static string Names(string[] names) => names.Length <= 8 ? string.Join(", ", names)
+            : string.Join(", ", names.Take(8)) + $" and {names.Length - 8} more";
+        var (few, npc) = (New(fewSales), New(npcPaysMore));
+        fewSales.Clear(); npcPaysMore.Clear();
+        foreach (var name in few.Concat(npc)) told[name] = now;
+        var parts = new List<string>();
+        if (few.Length > 0) parts.Add($"too few recent sales for an automatic minimum price: {Names(few)}");
+        if (npc.Length > 0) parts.Add($"an NPC pays more than the market: {Names(npc)}");
+        if (parts.Count > 0)
+            Plugin.ChatGui.Print("Not listed. " + string.Join("; ", parts) + ". To sell one anyway, type a minimum price " +
+                "for it on the Sell List.", "AutoTataru", null);
+    }
+
+    /// <summary>Lists or reprices one item and quality until the planner has nothing more for it (D-121).</summary>
+    private StepResult PollActions((uint ItemId, bool Hq) only)
     {
         Guard();
         if (action != null && listingStage is 1 or 2)
@@ -150,6 +251,7 @@ public sealed class SellRun : IDisposable
                 if (game.FillListingDialog(action, ref valuesSet) != true) return StepResult.Wait;
                 listingStage = 2;
             }
+            Guard(listing: true);
             if (!game.ConfirmListingDialog(action)) return StepResult.Wait;
             listingStage = 3; actionAt = DateTimeOffset.UtcNow; operations++;
             plugin.Decisions.Record(action.Reprice ? "Reprice" : "List", "Submitted", (action.Reprice ? $"{action.PreviousPrice:N0} -> " : "") +
@@ -159,14 +261,7 @@ public sealed class SellRun : IDisposable
         if (action != null && DateTimeOffset.UtcNow - actionAt > TimeSpan.FromSeconds(15))
             throw new TimeoutException("Listing confirmation timed out. Inspect retainer; the submitted action will not be retried.");
         if (game.InventoryBusy() || SellingGame.Visible("RetainerSell")) return StepResult.Wait;
-        SellingState state;
-        // 18:59 live log: 130 ms after a listing, slots and MarketItemCount briefly disagreed. Wait, bounded.
-        try { state = game.Read(); settlingSince = null; }
-        catch (ListingsSettlingException ex) when ((settlingSince ??= DateTimeOffset.UtcNow) > DateTimeOffset.UtcNow.AddSeconds(-15))
-        {
-            if (settlingReason != ex.Message) { settlingReason = ex.Message; plugin.Decisions.Record("Sell", "Waiting", ex.Message); }
-            return StepResult.Wait;
-        }
+        if (ReadSettled() is not { } state) return StepResult.Wait;
         if (state.RetainerId != retainer) throw new InvalidOperationException("Active retainer changed.");
         if (action != null)
         {
@@ -195,10 +290,7 @@ public sealed class SellRun : IDisposable
             return StepResult.Wait;
         }
         if (operations >= 100) throw new InvalidOperationException("Run operation limit reached.");
-        var next = SellingPlan.Next(plugin.Settings.EffectiveSellList(character), plugin.Settings.Selling, state.Stock,
-            state.Current, state.All, markets, home, state.OwnNames, DateTimeOffset.UtcNow, skipped,
-            (item, reason) => plugin.Decisions.Record("Sell", "Skipped", reason, item, state.Name), liveQuotes,
-            repriceNotes: repriceNotes, listingNotes: listingNotes);
+        var next = Plan(state, only);
         if (next == null) return StepResult.Done;
         if (!game.OpenListingDialog(next, state)) return StepResult.Wait;
         if (next.Reprice) plugin.Observations.Roster.ExcludeFromInference(character, retainer, (uint)next.MarketSlot);
@@ -211,6 +303,8 @@ public sealed class SellRun : IDisposable
     {
         runner.Tick();
         if (!Running) CancelFetch();
+        // Between the retainers of a Sell All this run is idle but the pass is not over: wait for its end.
+        if (!Running && (!plugin.RetainerRuns.Running || plugin.RetainerRuns.LoopWaiting)) TellAutomaticMinimums();
     }
     private void CancelFetch()
     {

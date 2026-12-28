@@ -40,6 +40,10 @@ public sealed class VendorIndex
 
     public int ItemCount => sellers.Count;
 
+    /// <summary>What an NPC asks in gil for the item, wherever it stands; null when none sells it without a quest.</summary>
+    public uint? GilPrice(uint itemId) =>
+        sellers.ContainsKey(itemId) && prices.GetValueOrDefault(itemId) is > 0 and var price ? price : null;
+
     /// <summary>
     /// NPCs selling the item and where they stand: Level placements plus positions seen in game. Zones the game's
     /// teleport can reach come first, then the cheapest, then by zone and name.
